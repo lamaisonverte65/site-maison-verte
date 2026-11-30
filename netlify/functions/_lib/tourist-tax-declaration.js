@@ -45,14 +45,21 @@ function regulatoryNight({ night, snapshot, classificationHistory, rules }) {
   if (!classification) return { dueCents: null, dueClassification: null, dueRuleId: null, reason: "Classement applicable introuvable ou ambigu." };
   const rule = findUniquePeriod((rules || []).filter((item) => item.is_active !== false && item.classification === classification.classification), String(night.date || ""));
   if (!rule) return { dueCents: null, dueClassification: classification.classification, dueRuleId: null, reason: "Barème applicable introuvable ou ambigu." };
-  const occupants = Number(snapshot?.occupants ?? night.occupants);
-  const taxablePeople = Number(snapshot?.taxablePeople ?? night.taxablePeople);
+  const rawOccupants = snapshot?.occupants ?? night.occupants;
+  const rawTaxable = snapshot?.taxablePeople ?? night.taxablePeople;
+  const occupants = rawOccupants == null ? NaN : Number(rawOccupants);
+  const taxablePeople = rawTaxable == null ? NaN : Number(rawTaxable);
   if (!Number.isInteger(occupants) || occupants < 1 || !Number.isInteger(taxablePeople) || taxablePeople < 0 || taxablePeople > occupants) {
     return { dueCents: null, dueClassification: classification.classification, dueRuleId: rule.id, reason: "Occupants ou personnes taxables non renseignés." };
   }
-  const nightlyPrice = Number(night.accommodationCents);
-  if (!Number.isSafeInteger(nightlyPrice) || nightlyPrice < 0) {
+  // Le tarif fixe des meublés classés ne dépend PAS du prix historique de la nuit.
+  const nightlyPrice = night.accommodationCents == null && rule.calculation_type === "fixed"
+    ? 0 : Number(night.accommodationCents);
+  if (night.accommodationCents == null && rule.calculation_type !== "fixed") {
     return { dueCents: null, dueClassification: classification.classification, dueRuleId: rule.id, reason: "Prix de nuitée historique manquant." };
+  }
+  if (!Number.isSafeInteger(nightlyPrice) || nightlyPrice < 0) {
+    return { dueCents: null, dueClassification: classification.classification, dueRuleId: rule.id, reason: "Prix de nuitée historique invalide." };
   }
   try {
     const result = calculateTouristTaxNight({ accommodationCents: nightlyPrice, occupants, taxablePeople, rule });
@@ -69,6 +76,8 @@ export function buildTouristTaxDeclarationRows({ bookings, classificationHistory
     const snapshot = booking.tourist_tax_snapshot;
     const storedNights = Array.isArray(snapshot?.nights) ? snapshot.nights : [];
     const snapshotNights = [...storedNights];
+    const review = booking.tax_review?.action === "save" ? booking.tax_review : null;
+    const reviewedNights = new Map((review?.night_details || []).map((night) => [night.date, night]));
     // Ne jamais perdre une réservation historique faute de snapshot fiscal.
     // Nuitées inconnues = lignes à compléter, JAMAIS taxe calculée par supposition.
     const knownDates = new Set(storedNights.map((night) => night?.date));
@@ -96,16 +105,29 @@ export function buildTouristTaxDeclarationRows({ bookings, classificationHistory
       const missingSnapshot = night.missingHistoricNight || snapshotTaxCents === null || !/^\d{4}-\d{2}-\d{2}$/.test(date)
         || date < String(booking.start_date) || date >= String(booking.end_date);
       const upcoming = !!todayDate && date >= todayDate;
+      const correction = reviewedNights.get(date) || null;
+      const corrected = !!review && !!correction;
+      const reviewedSource = !booking.requiresSourceReview || review?.source_confirmed === true;
+      const reviewOccupants = correction ? correction.adults + correction.minors : null;
+      const nightForCalculation = correction ? {
+        ...night,
+        occupants: reviewOccupants,
+        taxablePeople: correction.taxablePeople,
+        accommodationCents: correction.accommodationCents ?? night.accommodationCents,
+      } : night;
       let legal = { dueCents: null, dueClassification: null, dueRuleId: null, reason: null };
       let dueStatus = "not_calculated";
-      if (cancelled) {
+      if (corrected && !correction.performed) {
+        legal = { dueCents: 0, dueClassification: null, dueRuleId: null, reason: "Nuit confirmée non effectuée." };
+        dueStatus = "excluded";
+      } else if (cancelled && !corrected) {
         legal = { dueCents: 0, dueClassification: null, dueRuleId: null, reason: "Séjour annulé ou non réalisé : aucune taxe due." };
         dueStatus = "cancelled";
       } else if (upcoming) {
         dueStatus = "upcoming";
-      } else if (regulatoryAvailable && !missingSnapshot && !booking.requiresSourceReview) {
-        legal = regulatoryNight({ night, snapshot, classificationHistory, rules });
-        dueStatus = legal.dueCents === null ? "to_review" : "presumed_performed";
+      } else if (regulatoryAvailable && reviewedSource && (corrected || !missingSnapshot)) {
+        legal = regulatoryNight({ night: nightForCalculation, snapshot: corrected ? null : snapshot, classificationHistory, rules });
+        dueStatus = legal.dueCents === null ? "to_review" : corrected ? "confirmed" : "presumed_performed";
       } else if (regulatoryAvailable) {
         dueStatus = "to_review";
       }
@@ -117,12 +139,13 @@ export function buildTouristTaxDeclarationRows({ bookings, classificationHistory
         nightDate: date,
         bookingStatus: booking.status || null,
         collector: booking.tourist_tax_collector,
-        occupants: snapshot?.occupants ?? night.occupants ?? (booking.adults_count != null ? Number(booking.adults_count) + Number(booking.children_count || 0) : null),
-        taxablePeople: snapshot?.taxablePeople ?? night.taxablePeople ?? null,
-        adultsCount: booking.adults_count ?? null,
-        childrenCount: booking.children_count ?? null,
-        exemptPeople: Number(snapshot?.exemptPeople ?? 0),
-        accommodationCents: night.accommodationCents == null ? null : Math.max(0, Math.round(Number(night.accommodationCents) || 0)),
+        occupants: corrected ? reviewOccupants : (snapshot?.occupants ?? night.occupants ?? (booking.adults_count != null ? Number(booking.adults_count) + Number(booking.children_count || 0) : null)),
+        taxablePeople: corrected ? correction.taxablePeople : (snapshot?.taxablePeople ?? night.taxablePeople ?? null),
+        adultsCount: corrected ? correction.adults : (booking.adults_count ?? null),
+        childrenCount: corrected ? correction.minors : (booking.children_count ?? null),
+        exemptPeople: corrected ? (correction.adults - correction.taxablePeople) + correction.minors : Number(snapshot?.exemptPeople ?? 0),
+        accommodationCents: (correction?.accommodationCents ?? night.accommodationCents) == null
+          ? null : Math.max(0, Math.round(Number(correction?.accommodationCents ?? night.accommodationCents) || 0)),
         snapshotClassification: snapshot?.classification || night.rule?.classification || null,
         snapshotRuleId: night.rule?.id || null,
         snapshotTaxCents,
@@ -138,7 +161,15 @@ export function buildTouristTaxDeclarationRows({ bookings, classificationHistory
         dueStatus,
         dueDifferenceCents: legal.dueCents !== null && snapshotTaxCents !== null ? legal.dueCents - snapshotTaxCents : null,
         status: missingSnapshot ? "missing_snapshot_data" : "ok",
-        issue: booking.requiresSourceReview ? "Origine ou collecteur de taxe historique à confirmer." : missingSnapshot ? "Données historiques de taxe de séjour incomplètes : montant à contrôler." : legal.reason,
+        reviewApplied: corrected,
+        reviewId: corrected ? review.id : null,
+        reviewReason: corrected ? review.reason : null,
+        reviewCreatedAt: corrected ? review.created_at : null,
+        performed: corrected ? correction.performed : null,
+        sourceNeedsConfirmation: !!booking.requiresSourceReview && !reviewedSource,
+        issue: !reviewedSource ? "Origine ou collecteur de taxe historique à confirmer."
+          : dueStatus === "to_review" && missingSnapshot && !corrected ? "Données historiques de taxe de séjour incomplètes : à corriger."
+          : legal.reason,
       });
     });
   }
@@ -152,7 +183,7 @@ export function summarizeTouristTaxDeclaration(rows, { year, month }) {
   const platformRows = periodRows.filter((row) => row.collector === "platform");
   const sum = (list, key) => list.reduce((total, row) => total + (Number(row[key]) || 0), 0);
   const knownSnapshot = directRows.filter((row) => row.snapshotTaxCents !== null);
-  const dueRows = directRows.filter((row) => row.dueStatus === "presumed_performed");
+  const dueRows = directRows.filter((row) => ["presumed_performed", "confirmed"].includes(row.dueStatus));
   const exemptCancelled = directRows.filter((row) => row.dueStatus === "cancelled");
   const reviewedRows = directRows.filter((row) => row.dueStatus === "to_review");
   const provisionalDue = sum(dueRows, "dueTaxCents");
@@ -169,6 +200,8 @@ export function summarizeTouristTaxDeclaration(rows, { year, month }) {
       missingSnapshotNights: directRows.length - knownSnapshot.length,
       platformNights: platformRows.length,
       presumedPerformedNights: dueRows.length,
+      confirmedNights: dueRows.filter((row) => row.dueStatus === "confirmed").length,
+      excludedNights: directRows.filter((row) => row.dueStatus === "excluded").length,
       cancelledNights: exemptCancelled.length,
       cancelledTaxStillCollectedCents: sum(exemptCancelled, "netCollectedCents"),
       upcomingNights: directRows.filter((row) => row.dueStatus === "upcoming").length,

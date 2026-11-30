@@ -34,6 +34,9 @@ import DirectStripeAccountingImport from "./DirectStripeAccountingImport.jsx";
 import ReconciliationTableView from "./AccountingReconciliationPanel";
 import ExpenseAnalysisPanel from "./ExpenseAnalysisPanel.jsx";
 import AccountingJournalFilters from "./AccountingJournalFilters.jsx";
+import TouristTaxStayEditor from "./TouristTaxStayEditor.jsx";
+import TouristTaxOfficialPanel from "./TouristTaxOfficialPanel.jsx";
+import "./touristTaxCorrections.css";
 import { EMPTY_JOURNAL_FILTERS, JOURNAL_TAB_SCOPES, filterAccountingJournalEntries } from "../../utils/accountingJournalFilters.js";
 import "./declarationsV414Responsive.css";
 import { findPotentialDuplicateExpense } from "../../utils/expenseAnalysis.js";
@@ -150,10 +153,13 @@ function TouristTaxDeclarationPanel({ year }) {
   const [reference, setReference] = useState("");
   const [notes, setNotes] = useState("");
   const [version, setVersion] = useState(0);
+  const [editingStay, setEditingStay] = useState(null);
 
   useEffect(() => {
     setMonth(String(Number(year) === now.getFullYear() ? now.getMonth() + 1 : 1));
   }, [year]);
+
+  useEffect(() => { setEditingStay(null); }, [year, month]);
 
   useEffect(() => {
     let cancelled = false;
@@ -210,16 +216,23 @@ function TouristTaxDeclarationPanel({ year }) {
       id: row.bookingId, guestName: row.guestName, startDate: row.startDate, endDate: row.endDate,
       nights: 0, occupants: row.occupants, taxablePeople: row.taxablePeople,
       adults: row.adultsCount, minors: row.childrenCount,
-      dueCents: 0, uncertain: false, upcoming: false, cancelled: true,
+      dueCents: 0, uncertain: false, upcoming: false, cancelled: true, confirmed: false, allExcluded: true,
     };
     entry.nights += 1;
-    if (row.dueTaxCents !== null && row.dueStatus === "presumed_performed") entry.dueCents += Number(row.dueTaxCents);
+    if (row.dueTaxCents !== null && ["presumed_performed", "confirmed"].includes(row.dueStatus)) entry.dueCents += Number(row.dueTaxCents);
+    if (row.dueStatus === "confirmed") entry.confirmed = true;
     if (["to_review", "not_calculated"].includes(row.dueStatus)) entry.uncertain = true;
+    if (entry.adults !== row.adultsCount) entry.adults = "Variable";
+    if (entry.minors !== row.childrenCount) entry.minors = "Variable";
     if (row.dueStatus === "upcoming") entry.upcoming = true;
     if (row.dueStatus !== "cancelled") entry.cancelled = false;
+    if (row.dueStatus !== "excluded") entry.allExcluded = false;
     map.set(row.bookingId, entry);
     return map;
   }, new Map()).values());
+  const activeStay = stays.find((stay) => stay.id === editingStay) || null;
+  const activeStayRows = activeStay ? (registry?.directRows || []).filter((row) => row.bookingId === activeStay.id) : [];
+  const stayHistory = activeStay ? (registry?.stayReviewEvents || []).filter((event) => event.booking_id === activeStay.id) : [];
   return <>
     <div style={styles.panelHeader}>
       <div><h3 style={{ margin: "2px 0", fontSize: 19 }}>Taxe de séjour — Aure Louron</h3><p style={{ ...styles.muted, fontSize: 12 }}>Réservations effectuées sur le site uniquement.</p></div>
@@ -234,13 +247,14 @@ function TouristTaxDeclarationPanel({ year }) {
         <span><strong>{stays.length}</strong> séjour(s) du site</span>
         <span><strong>{totals.presumedPerformedNights || 0}</strong> nuitée(s) présumée(s) effectuée(s)</span>
         <span>Taxe indicative à déclarer : <strong>{centsMoney(dueCents)}</strong></span>
-        {(totals.needsReviewNights > 0 || totals.missingSnapshotNights > 0) && <strong style={{ color: "#b91c1c" }}>Données incomplètes : total non déclarable</strong>}
+        {totals.needsReviewNights > 0 && <strong style={{ color: "#b91c1c" }}>Données à corriger : calcul incomplet</strong>}
+        {totals.confirmedNights > 0 && <span><strong>{totals.confirmedNights}</strong> nuitée(s) vérifiée(s) manuellement</span>}
       </div>
       <div style={styles.tableWrapper}><table style={{ ...styles.table, minWidth: 780, fontSize: 12 }}>
         <thead><tr>
           <th style={styles.th}>Client</th><th style={styles.th}>Arrivée</th><th style={styles.th}>Départ</th>
           <th style={styles.th}>Nuits du mois</th><th style={styles.th}>Adultes</th><th style={styles.th}>Mineurs</th>
-          <th style={styles.th}>Taxe indicative</th><th style={styles.th}>État</th>
+          <th style={styles.th}>Taxe indicative</th><th style={styles.th}>État</th><th style={styles.th}>Correction</th>
         </tr></thead>
         <tbody>
           {stays.map((stay) => <tr key={stay.id}>
@@ -248,11 +262,18 @@ function TouristTaxDeclarationPanel({ year }) {
             <td style={styles.td}>{stay.nights}</td><td style={styles.td}>{stay.adults ?? "—"}</td>
             <td style={styles.td}>{stay.minors ?? "—"}</td>
             <td style={styles.td}>{stay.uncertain ? "À vérifier" : centsMoney(stay.dueCents)}</td>
-            <td style={styles.td}>{stay.uncertain ? "À vérifier" : stay.upcoming ? "Séjour à venir" : stay.cancelled ? "Annulé" : "Présumé effectué"}</td>
+            <td style={styles.td}>{stay.uncertain ? "À vérifier" : stay.upcoming ? "Séjour à venir" : stay.cancelled ? "Annulé" : stay.allExcluded ? "Non effectué" : stay.confirmed ? "Vérifié" : "Présumé effectué"}</td>
+            <td style={styles.td}><button type="button" style={styles.smallButton} onClick={() => setEditingStay(stay.id === editingStay ? null : stay.id)}>{stay.id === editingStay ? "Fermer" : "Vérifier / Corriger"}</button></td>
           </tr>)}
-          {!stays.length && <tr><td style={styles.td} colSpan="8">Aucune nuitée directe LMV à déclarer pour ce mois. Registre à 0.</td></tr>}
+          {!stays.length && <tr><td style={styles.td} colSpan="9">Aucune nuitée directe LMV à déclarer pour ce mois. Registre à 0.</td></tr>}
         </tbody>
       </table></div>
+      {activeStay && <TouristTaxStayEditor
+        stay={activeStay} rows={activeStayRows} history={stayHistory}
+        onClose={() => setEditingStay(null)} onSaved={() => setVersion((v) => v + 1)}
+      />}
+      <TouristTaxOfficialPanel year={Number(year)} month={Number(month)} registry={registry}
+        paidCents={paidCents} onSaved={() => setVersion((v) => v + 1)} />
       <details style={{ marginTop: 10 }}><summary style={{ cursor: "pointer", fontSize: 13, fontWeight: 700 }}>Détails du calcul, écarts et contrôle des nuitées</summary>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 18, padding: "10px 0", fontSize: 12 }}>
           <span>Taxe facturée : {centsMoney(totals.billedForDueCents)}</span>
@@ -263,7 +284,8 @@ function TouristTaxDeclarationPanel({ year }) {
         <p style={styles.muted}>Nuitées présumées effectuées : {totals.presumedPerformedNights || 0} · Annulées : {totals.cancelledNights || 0} · Futures : {totals.upcomingNights || 0} · À vérifier : {totals.needsReviewNights || 0}.</p>
         <p style={styles.muted}>Vérifier les séjours réellement effectués et les montants encaissés avant toute déclaration. Un encaissement enregistré à 0 € n'est pas une preuve de non-paiement.</p>
         {totals.cancelledTaxStillCollectedCents > 0 && <p style={styles.error}>Taxe éventuellement collectée sur des nuits annulées : {centsMoney(totals.cancelledTaxStillCollectedCents)}.</p>}
-        {(totals.needsReviewNights > 0 || totals.missingSnapshotNights > 0) && <p style={styles.error}>{totals.needsReviewNights || 0} nuitée(s) non calculables et {totals.missingSnapshotNights || 0} snapshot(s) incomplets : ne pas déclarer ce total sans vérification.</p>}
+        {totals.needsReviewNights > 0 && <p style={styles.error}>{totals.needsReviewNights} nuitée(s) encore non calculables : vérifier ou corriger les séjours.</p>}
+        {totals.missingSnapshotNights > 0 && <p style={styles.muted}>{totals.missingSnapshotNights} nuitée(s) avec ancien historique contractuel incomplet ; une correction fiscale vérifiée peut permettre le calcul sans réécrire les anciennes factures.</p>}
       <div style={styles.tableWrapper}><table style={{ ...styles.table, minWidth: 1350 }}><thead><tr>
         <th style={styles.th}>Nuit</th><th style={styles.th}>Voyageur</th><th style={styles.th}>Occupants</th><th style={styles.th}>Taxables</th>
         <th style={styles.th}>Classement contrat</th><th style={styles.th}>Taxe facturée</th><th style={styles.th}>Classement nuitée</th><th style={styles.th}>Taxe indicative</th><th style={styles.th}>Écart</th><th style={styles.th}>Statut</th>
@@ -273,7 +295,7 @@ function TouristTaxDeclarationPanel({ year }) {
           <td style={styles.td}>{row.snapshotClassification || "—"}</td><td style={styles.td}>{row.snapshotTaxCents === null ? "—" : centsMoney(row.snapshotTaxCents)}</td>
           <td style={styles.td}>{row.dueClassification || "—"}</td><td style={styles.td}>{row.dueTaxCents === null ? "—" : centsMoney(row.dueTaxCents)}</td>
           <td style={styles.td}>{row.dueDifferenceCents === null ? "—" : centsMoney(row.dueDifferenceCents)}</td>
-          <td style={styles.td}>{({ presumed_performed: "Présumée effectuée", cancelled: "Annulée : 0 € dû", upcoming: "À venir", to_review: "À vérifier", not_calculated: "Non calculé" })[row.dueStatus] || "À vérifier"}{row.issue ? ` — ${row.issue}` : ""}</td>
+          <td style={styles.td}>{({ presumed_performed: "Présumée effectuée", confirmed: "Vérifiée manuellement", excluded: "Nuit non effectuée : 0 € dû", cancelled: "Annulée : 0 € dû", upcoming: "À venir", to_review: "À vérifier", not_calculated: "Non calculé" })[row.dueStatus] || "À vérifier"}{row.issue ? ` — ${row.issue}` : ""}</td>
         </tr>)}
         {!(registry.directRows || []).length && <tr><td style={styles.td} colSpan="10">Aucune nuitée directe LMV à déclarer pour ce mois. Registre à 0.</td></tr>}
       </tbody></table></div>

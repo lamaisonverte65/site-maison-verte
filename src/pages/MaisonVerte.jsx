@@ -1433,7 +1433,7 @@ export default function MaisonVerte() {
               </div>
 
               <p>
-                <strong>{reviewCopy?.googleCount || "5,0/5 · 3 avis Google"}</strong>
+                <strong>{reviewCopy?.googleCount || "5,0/5 · 4 avis Google"}</strong>
                 <br />
                 {reviewCopy?.googleThanks || "Merci aux voyageurs qui ont déjà partagé leur expérience."}
               </p>

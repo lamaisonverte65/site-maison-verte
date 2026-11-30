@@ -44,3 +44,25 @@ export async function saveTouristTaxRemittance({ year, month, paymentDate, amoun
 export async function voidTouristTaxRemittance(id) {
   return authorizedTouristTaxRequest(remittanceUrl, { method: "POST", body: { action: "void", id } });
 }
+
+const adjustmentsUrl = "/.netlify/functions/admin-tourist-tax-adjustments";
+export async function saveTouristTaxStayReview({ bookingId, nights, sourceConfirmed, reason }) {
+  return authorizedTouristTaxRequest(adjustmentsUrl, {
+    method: "POST", body: { action: "save_stay", bookingId, nights, sourceConfirmed, reason },
+  });
+}
+export async function resetTouristTaxStayReview({ bookingId, reason }) {
+  return authorizedTouristTaxRequest(adjustmentsUrl, {
+    method: "POST", body: { action: "reset_stay", bookingId, reason },
+  });
+}
+export async function saveTouristTaxOfficialAmount({ year, month, amountCents, declaredDate, reference, reason }) {
+  return authorizedTouristTaxRequest(adjustmentsUrl, {
+    method: "POST", body: { action: "save_official", year, month, amountCents, declaredDate, reference, reason },
+  });
+}
+export async function resetTouristTaxOfficialAmount({ year, month, reason }) {
+  return authorizedTouristTaxRequest(adjustmentsUrl, {
+    method: "POST", body: { action: "reset_official", year, month, reason },
+  });
+}

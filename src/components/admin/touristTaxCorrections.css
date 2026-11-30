@@ -1,0 +1,16 @@
+.lmv-tax-editor { background:#f8faf9; border:1px solid #cddcd2; border-radius:14px; padding:16px; margin:14px 0 20px; min-width:0; }
+.lmv-tax-nights { display:grid; gap:4px; max-width:100%; overflow-x:auto; }
+.lmv-tax-night { display:grid; grid-template-columns: minmax(100px,1.2fr) minmax(78px,.6fr) repeat(3,minmax(85px,.85fr)) minmax(130px,1.4fr); gap:8px; align-items:center; padding:8px; border-bottom:1px solid #e4ece7; font-size:13px; }
+.lmv-tax-night > * { min-width:0; }
+.lmv-tax-night-head { background:#eaf2ed; }
+.lmv-tax-mobile-label { display:none; }
+.lmv-tax-night label { display:block; min-width:0; }
+.lmv-tax-editor button { min-height:38px; }
+@media (max-width:760px) {
+  .lmv-tax-editor { padding:12px; }
+  .lmv-tax-night-head { display:none; }
+  .lmv-tax-night { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; padding:12px 0; }
+  .lmv-tax-night > strong { grid-column:1; }
+  .lmv-tax-night > label:nth-child(2) { grid-column:2; justify-self:end; }
+  .lmv-tax-mobile-label { display:block; font-size:12px; margin-bottom:4px; color:#475569; }
+}
