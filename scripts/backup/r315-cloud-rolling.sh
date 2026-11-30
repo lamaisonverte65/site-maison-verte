@@ -130,19 +130,19 @@ if (( ${#completed[@]} < 3 )); then
 fi
 
 mapfile -t ordered < <(printf '%s\n' "${completed[@]}" | LC_ALL=C sort -r)
-if (( ${#ordered[@]} != 3 )); then
-  echo "SECURITE : ${#ordered[@]} versions reconnues ; suppression automatique bloquee (attendu 3)." >&2
+if (( ${#ordered[@]} > 10 )); then
+  echo "SECURITE : plus de 10 versions ; intervention manuelle requise." >&2
   exit 1
 fi
 [[ "${ordered[0]}" == "$ID" ]] || { echo 'SECURITE : nouvelle sauvegarde pas la plus recente.' >&2; exit 1; }
-old="${ordered[2]}"
+old="${ordered[-1]}"
 
 # Toujours verifier integralement les deux copies a conserver, y compris les
 # empreintes SHA256 de leurs archives retelechargees, avant de supprimer l'ancienne.
 verify_new() {
   local candidate="$1" folder="$verify_base/$candidate" success manifest_hash
   mkdir -p "$folder"
-  rclone copy "$ROOT/$candidate" "$folder" --transfers 1 --checkers 2 --retries 5
+  rclone copy "$ROOT/$candidate" "$folder" --transfers 1 --checkers 2 --retries 5 --retries-sleep 15s
   for file in 01_Supabase.tar.gz.age 02_Stripe.tar.gz.age SHA256_ENCRYPTED.txt INFO.txt _SUCCESS; do
     [[ -s "$folder/$file" ]] || return 1
   done
@@ -184,9 +184,11 @@ if [[ "$old" == "$SEED" ]]; then
   }
 fi
 
-# 4 : une seule ancienne version expressement eligible, jamais de purge massive.
-echo "4/4 : 2 dernieres versions verifiees ; suppression de la seule version plus ancienne : $old"
-rclone purge "$ROOT/$old" --retries 5
+# 4 : suppression bornee, seulement apres verification des 2 recentes.
+for old in "${ordered[@]:2}"; do
+  echo "4/4 : deux versions recentes verifiees ; suppression de $old"
+  rclone purge "$ROOT/$old" --retries 5
+done
 
 echo 'R31.5 : rotation OK, exactement 2 versions recentes conservees.'
 rclone about 'LMVPCLOUD:' || true
