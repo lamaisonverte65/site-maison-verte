@@ -2,6 +2,7 @@ import { createClient } from "@supabase/supabase-js";
 import { authorizationResponse, authorizeAdminRequest } from "./_lib/admin-auth.js";
 import { canMutateReservationData } from "./_lib/business-mutation-policy.js";
 import { DATE_CONFLICT_MESSAGE, isBookingDateConflictError } from "./_lib/public-booking-request.js";
+import { ensureAdminPeriodAvailable, ADMIN_DATE_CONFLICT } from "./_lib/admin-availability.js";
 import { calculatePublicBookingQuote, quoteToBookingMoney } from "./_lib/booking-quote.js";
 import { hasV410FinancialSnapshot, recordedPaidAmount } from "./_lib/booking-financial-authority.js";
 
@@ -310,6 +311,9 @@ export async function handler(event) {
       };
     }
 
+    if (startDate !== String(existingBooking.start_date || "").slice(0, 10) || endDate !== String(existingBooking.end_date || "").slice(0, 10)) {
+      await ensureAdminPeriodAvailable(supabase, startDate, endDate, { excludeBookingId: bookingId, allowMatchingExternalSource: ["booking", "airbnb"].includes(bookingKind) ? bookingKind : null });
+    }
     const customer = await findOrCreateCustomer(body, startDate, endDate);
 
     let guestFirstName = cleanText(body.firstName);
@@ -444,6 +448,7 @@ export async function handler(event) {
     return { statusCode: 200, body: JSON.stringify({ success: true, booking, financialAdjustment }) };
   } catch (error) {
     console.error("Erreur update-booking-request :", error);
+    if (error.code === ADMIN_DATE_CONFLICT) return { statusCode: 409, body: JSON.stringify({ code: ADMIN_DATE_CONFLICT, error: error.message }) };
     if (isBookingDateConflictError(error)) {
       return { statusCode: 409, body: JSON.stringify({ code: "DATE_CONFLICT", error: DATE_CONFLICT_MESSAGE }) };
     }

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { isDirectTaxBooking } from "../netlify/functions/_lib/tourist-tax-review-validation.js";
 import fs from "node:fs";
 const read = (path) => fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
@@ -25,9 +26,25 @@ test("R29 communication omits scheduled automatic messages and displays human me
 });
 test("R29 tax declaration is server-scoped to website/direct, never platform or admin-personal", () => {
   const tax = read("netlify/functions/admin-tourist-tax-declaration.js");
-  assert.match(tax, /source === "website" \|\| source === "direct"/);
-  assert.match(tax, /collector !== "platform"/);
-  assert.match(tax, /collector === "la_maison_verte"/);
+  // The endpoint must use the shared V4.17 predicate, not a duplicated filter.
+  assert.match(tax, /import\s*\{\s*isDirectTaxBooking\s*\}\s*from\s*"\.\/_lib\/tourist-tax-review-validation\.js"/);
+  assert.match(tax, /\.filter\(isDirectTaxBooking\)/);
+  for (const source of ["website", "direct", "admin_client"]) {
+    for (const tourist_tax_collector of ["la_maison_verte", null, ""]) {
+      assert.equal(isDirectTaxBooking({ source, tourist_tax_collector }), true, source);
+    }
+    assert.equal(isDirectTaxBooking({ source, tourist_tax_collector: "platform" }), false, source);
+  }
+  for (const source of ["booking", "booking_import", "airbnb", "airbnb_import", "admin_personal", "unknown"]) {
+    for (const tourist_tax_collector of ["la_maison_verte", "platform", null]) {
+      assert.equal(isDirectTaxBooking({ source, tourist_tax_collector }), false, source);
+    }
+  }
+  assert.equal(isDirectTaxBooking({ source: null, tourist_tax_collector: "la_maison_verte" }), true);
+  assert.equal(isDirectTaxBooking({ source: null, tourist_tax_collector: null }), false);
+  assert.equal(isDirectTaxBooking({ source: null, tourist_tax_collector: "platform" }), false);
+  assert.equal(isDirectTaxBooking({ source: " WEBSITE ", tourist_tax_collector: " LA_MAISON_VERTE " }), true);
+  assert.equal(isDirectTaxBooking(null), false);
   assert.match(tax, /requiresSourceReview/);
   assert.doesNotMatch(tax, /\.in\("tourist_tax_collector"/);
 });

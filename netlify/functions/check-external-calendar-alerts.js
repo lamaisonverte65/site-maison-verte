@@ -13,6 +13,7 @@ import {
   processExternalConflictAlerts,
   reconcileSuccessfulExternalSources,
 } from "./_lib/external-occupancy-conflicts.js";
+import { reconcileLinkedExternalBookings, validateExternalCalendarText } from "./_lib/external-booking-sync.js";
 import { escapeHtml } from "./_lib/html.js";
 import { resendEmail } from "./_lib/resend-email.js";
 
@@ -37,7 +38,15 @@ async function getCurrentExternalOccupancies() {
   if (!sources.length) throw new Error("Aucune source iCal externe configurée.");
   const result = await collectExternalCalendarFeeds(
     sources,
-    (url) => ical.async.fromURL(url),
+    async (url) => {
+      const response = await fetch(url, { signal: AbortSignal.timeout(12000), cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const text = await response.text();
+      const count = validateExternalCalendarText(text);
+      const parsed = ical.sync.parseICS(text);
+      if (Object.values(parsed).filter(e => e?.type === "VEVENT").length !== count) throw new Error("VEVENT iCal incomplets ou UID ambigus");
+      return parsed;
+    },
     toDateString,
     (error) => console.error("Erreur lecture ICS alerte:", error.message),
   );
@@ -157,6 +166,46 @@ async function sendConflictAlertEmail(email) {
   if (!response.ok) throw new Error("Envoi de l'alerte de chevauchement refusé.");
 }
 
+const linkedBookingRepository = {
+  async loadBookings(ids) {
+    const rows = [];
+    for (let i = 0; i < ids.length; i += 100) {
+      const { data, error } = await supabase.from("booking_requests").select("id,source,status,start_date,end_date,nights,updated_at").in("id", ids.slice(i, i + 100));
+      if (error) throw error;
+      rows.push(...(data || []));
+    }
+    return rows;
+  },
+  async updateBooking(change, now) {
+    const b = change.booking;
+    // Optimistic guard: do not overwrite a concurrent manual edit.
+    let query = supabase.from("booking_requests").update({ ...change.patch, updated_at: now,
+      ...(change.kind === "cancel" ? { cancelled_at: now } : {}) })
+      .eq("id", b.id).eq("source", b.source).eq("status", b.status).eq("start_date", b.start_date).eq("end_date", b.end_date);
+    query = b.updated_at ? query.eq("updated_at", b.updated_at) : query.is("updated_at", null);
+    const { data, error } = await query.select("id").maybeSingle();
+    if (error) throw error;
+    return Boolean(data);
+  },
+  async logChange(change, now) {
+    const { error } = await supabase.from("booking_events").insert({
+      booking_request_id: change.booking.id,
+      event_type: change.kind === "cancel" ? "external_calendar_booking_cancelled" : "external_calendar_booking_dates_changed",
+      label: change.kind === "cancel" ? "Annulation externe iCal" : "Modification des dates iCal",
+      message: "Synchronisation automatique de la réservation externe liée.",
+      actor: "system",
+      metadata: { source: change.action.source, external_uid: change.action.uid, previous: { start_date: change.booking.start_date, end_date: change.booking.end_date, status: change.booking.status }, changes: change.patch, synchronized_at: now },
+    });
+    if (error) console.error("SYNC-01 historique:", error.message);
+  },
+  async updateActionDates(change, now) {
+    const { error } = await supabase.from("external_calendar_actions")
+      .update({ start_date: change.patch.start_date, end_date: change.patch.end_date, updated_at: now })
+      .eq("id", change.action.id).eq("source", change.action.source).eq("uid", change.action.uid).eq("is_active", true);
+    if (error) throw error;
+  },
+};
+
 export async function runExternalCalendarAlerts({ sendAlertEmails = false } = {}) {
   const current = await getCurrentExternalOccupancies();
   const seenAt = new Date().toISOString();
@@ -166,6 +215,19 @@ export async function runExternalCalendarAlerts({ sendAlertEmails = false } = {}
     seenAt,
     current.successfulSources,
   );
+  const { data: linkedActions, error: linkedError } = await supabase.from("external_calendar_actions")
+    .select("*").eq("is_active", true).in("action", ["convert", "split", "manual_periods"]);
+  if (linkedError) throw linkedError;
+  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Paris", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(seenAt));
+  let linkedResult = null;
+  let linkedFailure = null;
+  try {
+    linkedResult = await reconcileLinkedExternalBookings(linkedBookingRepository, linkedActions || [], current, today, seenAt);
+    if (linkedResult.reviews.length) console.warn("SYNC-01 rapprochements à vérifier", JSON.stringify(linkedResult.reviews));
+  } catch (error) {
+    linkedFailure = error;
+    console.error("SYNC-01 synchronisation des fiches:", error.message);
+  }
   const { conflictResult, missingResult } = await runIndependentAlertPaths(
     async () => {
       await reconcileSuccessfulExternalSources(
@@ -183,12 +245,7 @@ export async function runExternalCalendarAlerts({ sendAlertEmails = false } = {}
     },
     async () => {
       if (!sendAlertEmails) return { checked: 0, missing: 0, skipped: true };
-      const { data: actions, error } = await supabase
-        .from("external_calendar_actions")
-        .select("*")
-        .eq("is_active", true)
-        .in("action", ["convert", "split"]);
-      if (error) throw error;
+      const actions = (linkedActions || []).filter(action => !action.end_date || action.end_date > today);
       const missing = missingActionsFromSuccessfulSources(actions, current);
       const repository = alertRepository();
       const claimed = await claimMissingAlerts(repository, missing);
@@ -204,12 +261,14 @@ export async function runExternalCalendarAlerts({ sendAlertEmails = false } = {}
       return { checked: (actions || []).length, missing: claimed.length };
     }
   );
+  if (linkedFailure) throw linkedFailure;
   return {
     success: true,
     checked: missingResult.checked,
     missing: missingResult.missing,
     conflictAlertsSent: conflictResult.sent,
     alertEmailsSkipped: !sendAlertEmails,
+    linkedBookings: linkedResult,
   };
 }
 

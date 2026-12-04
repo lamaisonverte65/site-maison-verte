@@ -3,6 +3,7 @@ import { styles } from "./adminStyles";
 import CustomerList from "./customer/CustomerList";
 import CustomerDetails from "./customer/CustomerDetails";
 import CustomerCreateModal from "./CustomerCreateModal";
+import CustomerVCardExchange from "./customer/CustomerVCardExchange";
 import PermissionGate from "./common/PermissionGate";
 import { ADMIN_PERMISSIONS } from "../../utils/adminPermissions";
 
@@ -10,6 +11,8 @@ export default function CustomersPanel({
   customerFilter,
   onCustomerFilterChange,
   filteredCustomers,
+  customers,
+  bookingRequests,
   customerSort,
   customerReservations,
   customerActions,
@@ -62,6 +65,7 @@ export default function CustomersPanel({
             <button style={styles.addButton} onClick={() => customerActions.bulkEmail("loyal")}>Email clients fidèles</button>
           </PermissionGate>
           <PermissionGate permissions={permissions} permission={ADMIN_PERMISSIONS.manageCustomers}>
+            <CustomerVCardExchange customers={customers || []} filteredCustomers={filteredCustomers} bookingRequests={bookingRequests} onImport={customerActions.importContacts} />
             <button style={styles.addButton} onClick={() => setShowCreateCustomer(true)}>Ajouter client</button>
           </PermissionGate>
         </div>

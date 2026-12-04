@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { isDirectTaxBooking } from "../netlify/functions/_lib/tourist-tax-review-validation.js";
 import fs from 'node:fs';
 import { adminBookingPaymentMode, adminBookingPaymentState } from '../netlify/functions/_lib/admin-booking-modes.js';
 import { nightsBetween } from '../src/components/admin/calendar/calendarHelpers.js';
@@ -73,8 +74,19 @@ test('R30: atomic and guarded cash receipt, one booking only, no fake Stripe pay
 });
 test('R30: cash stays in direct tourist tax but personal is excluded',()=>{
   const declaration=read('netlify/functions/admin-tourist-tax-declaration.js');
-  assert.match(declaration,/source === "admin_client"/);
-  assert.doesNotMatch(declaration,/source === "admin_personal"/);
+  assert.match(declaration,/\.filter\(isDirectTaxBooking\)/);
+  const create = read('netlify/functions/create-personal-booking.js');
+  assert.match(create,/if \(kind === "site"\) return "admin_client"/);
+  assert.match(create,/return "admin_personal"/);
+  const cash = adminBookingPaymentState({bookingKind:'site',paymentMethod:'cash',total:204.60,sendPaymentLink:true});
+  assert.equal(cash.paymentStatus,'cash_pending');
+  assert.equal(cash.checkout,false);
+  for (const payment_status of [cash.paymentStatus,'manual_paid']) {
+    const booking = {source:'admin_client', tourist_tax_collector:'la_maison_verte', admin_payment_method:'cash', payment_status, status:cash.status};
+    assert.equal(isDirectTaxBooking(booking),true);
+    assert.equal(isDirectTaxBooking({...booking,source:'admin_personal'}),false);
+    assert.equal(isDirectTaxBooking({...booking,tourist_tax_collector:'platform'}),false);
+  }
 });
 test('R30: past blocks filtered for active calendar, not deleted',()=>{
   const calendar=read('src/components/CalendarAdmin.jsx');

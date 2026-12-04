@@ -47,10 +47,12 @@ export async function collectExternalCalendarFeeds(
       const sourceOccupations = [];
       for (const key in events) {
         const event = events[key];
-        if (!event || event.type !== "VEVENT" || !event.uid) continue;
+        if (!event || event.type !== "VEVENT") continue;
+        if (!event.uid) throw new Error("VEVENT sans UID");
+        if (String(event.status || "").toUpperCase() === "CANCELLED") continue;
         const startDate = toDateString(event.start);
         const endDate = toDateString(event.end);
-        if (!startDate || !endDate || endDate <= startDate) continue;
+        if (!startDate || !endDate || endDate <= startDate) throw new Error("VEVENT aux dates invalides");
         sourceUids.push(`${sourceConfig.source}\u0000${event.uid}`);
         sourceOccupations.push({
           source: sourceConfig.source,

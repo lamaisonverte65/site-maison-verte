@@ -1,4 +1,5 @@
 import { styles } from "./calendarStyles";
+import { isCalendarHistory } from "../../../utils/calendarHistory.js";
 import { buildExternalReservation, formatDate, formatLocalDate } from "./calendarHelpers";
 
 function getTodaySummary(events = []) {
@@ -11,7 +12,7 @@ function getTodaySummary(events = []) {
         : event.extendedProps?.reservation;
       return { event, reservation };
     })
-    .filter(({ reservation }) => reservation?.start_date && reservation?.end_date)
+    .filter(({ reservation }) => reservation?.start_date && reservation?.end_date && !isCalendarHistory(reservation.status))
     .sort((a, b) => String(a.reservation.start_date).localeCompare(String(b.reservation.start_date)));
 
   const arrivals = stays.filter(({ reservation }) => String(reservation.start_date).slice(0, 10) === today);

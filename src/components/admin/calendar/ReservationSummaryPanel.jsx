@@ -1,4 +1,5 @@
 import { styles } from "./calendarStyles";
+import { calendarHistoryLabel } from "../../../utils/calendarHistory.js";
 import { formatDate, nightsBetween } from "./calendarHelpers";
 
 function getReservationName(reservation = {}) {
@@ -75,6 +76,7 @@ export default function ReservationSummaryPanel({
     <div style={{ display: "grid", gap: "14px" }}>
       <div>
         <h3 style={{ marginBottom: "6px" }}>{name}</h3>
+        {calendarHistoryLabel(reservation.status) && <p style={{ color: "#6b7280", fontWeight: 700 }}>{calendarHistoryLabel(reservation.status)} — dates non bloquées</p>}
         <p style={styles.muted}>{formatDate(start)} → {formatDate(end)}</p>
         {nightLabel && <p style={styles.muted}>{nightLabel}</p>}
       </div>

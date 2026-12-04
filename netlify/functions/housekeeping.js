@@ -80,7 +80,10 @@ async function listReservations() {
   const linked = new Map((enrichmentResult.data || []).map((row) => [externalKey(row.source, row.uid), row]));
   const visibleOccupations = filterVisibleExternalOccupations(
     occupationsResult.data || [],
-    actionsResult.data || [],
+    (actionsResult.data || []).map(action => ({
+      ...action,
+      created_booking_ids: (Array.isArray(action.created_booking_ids) ? action.created_booking_ids : []).filter(id => (bookingsResult.data || []).some(booking => booking.id === id)),
+    })),
   );
   const reservations = [
     ...(bookingsResult.data || []).map((row) => toHousekeepingReservation(row, notes.direct.get(row.id) || [], cleaningIssues.get(row.id) || null)),

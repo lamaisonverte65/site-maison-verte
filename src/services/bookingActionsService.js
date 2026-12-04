@@ -131,7 +131,7 @@ export function buildRefundSubmission(modal, values, overrides = {}) {
 }
 
 export async function logBookingEvent(supabase, bookingId, eventType, label, message, metadata = {}) {
-  if (!bookingId) return;
+  if (!bookingId) return false;
   const { error } = await supabase.from("booking_events").insert([{
     booking_request_id: bookingId,
     event_type: eventType,
@@ -140,4 +140,33 @@ export async function logBookingEvent(supabase, bookingId, eventType, label, mes
     metadata,
   }]);
   if (error) console.error("Erreur historique action :", error.message);
+  return !error;
+}
+
+// Une décision métier déjà enregistrée ne doit pas être rejouée parce que
+// la notification ou l'historique échoue. Aucun renvoi automatique.
+export async function completeDecisionNotification({ send, record }) {
+  let notificationStatus = "sent";
+  try {
+    await send();
+  } catch (error) {
+    notificationStatus = /email_guard_[a-z_]+/.test(String(error?.message || ""))
+      ? "blocked" : "unconfirmed";
+  }
+  let historySaved = false;
+  try {
+    historySaved = await record(notificationStatus) === true;
+  } catch (error) {
+    console.error("Erreur historique action :", error?.message);
+  }
+  return { notificationStatus, historySaved };
+}
+
+export function decisionNotificationMessage(summary, { notificationStatus, historySaved }) {
+  const notification = notificationStatus === "sent"
+    ? " Email envoyé."
+    : notificationStatus === "blocked"
+      ? " Email non envoyé : protection des envois active."
+      : " Envoi de l’email non confirmé. Vérifiez le journal des emails avant tout renvoi.";
+  return summary + notification + (historySaved ? "" : " Historique non enregistré : vérifiez la fiche.");
 }

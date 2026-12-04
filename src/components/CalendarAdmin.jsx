@@ -37,6 +37,8 @@ import {
   selectionStartsBeforeToday,
   shouldShowAdminCalendarToolbar,
 } from "./admin/calendar/calendarHelpers";
+import { isAdminDateSelectionBlocked } from "../utils/adminDateAvailability";
+import { isCalendarHistory, calendarHistoryLabel } from "../utils/calendarHistory.js";
 
 const COLORS = {
   airbnb: "#dc2626",          // Airbnb : rouge
@@ -49,6 +51,7 @@ const COLORS = {
   personal: "#6b7280",        // Réservation personnelle : gris
   admin_block: "#111827",     // Dates bloquées : noir
   price: "#0f766e",
+  cancelled: "#e5e7eb",
 };
 
 function getColor(status) {
@@ -125,6 +128,8 @@ export default function CalendarAdmin({
   onHousekeepingCleaningIssueReport,
 }) {
   const [events, setEvents] = useState([]);
+  const [showCancelled, setShowCancelled] = useState(true);
+  const [unavailableDates, setUnavailableDates] = useState(null);
   const [blocks, setBlocks] = useState([]);
   const [customers, setCustomers] = useState([]);
   const [seasonPrices, setSeasonPrices] = useState([]);
@@ -269,6 +274,8 @@ export default function CalendarAdmin({
     try {
       const { data: { session } } = await supabase.auth.getSession();
       const { calendarData, warnings } = await loadExternalCalendarForAdmin(fetch, session?.access_token || "");
+      if (!Array.isArray(calendarData.unavailableDates)) throw new Error("Disponibilités administrateur indisponibles.");
+      setUnavailableDates(calendarData.unavailableDates);
       setExternalCalendarWarnings(warnings);
 
       const pricing = await loadPricing();
@@ -314,8 +321,11 @@ export default function CalendarAdmin({
         .select("*")
         .order("start_date", { ascending: true });
 
+      const { data: externalActions, error: actionError } = await supabase.from("external_calendar_actions")
+        .select("source,uid,status,is_active,created_booking_ids").eq("is_active", true);
+      if (actionError) console.warn("SYNC-01 : rapprochement visuel non disponible", actionError.message);
       const directEvents = (requests || [])
-        .filter((reservation) => !["refused", "expired", "cancelled"].includes(reservation.status))
+        .filter((reservation) => reservation.status !== "expired")
         .map((reservation) => {
           const status = reservation.status || "pending";
           const reservationSource = String(reservation.source || reservation.contract_version || "").toLowerCase();
@@ -324,7 +334,9 @@ export default function CalendarAdmin({
           const isBooking = reservationSource.includes("booking");
           const isAirbnb = reservationSource.includes("airbnb");
           const cashToCollect = reservation.admin_payment_method === "cash" && reservation.payment_status === "cash_pending";
-          const color = isAdminPersonal ? COLORS.personal : isBooking ? COLORS.booking : isAirbnb ? COLORS.airbnb : cashToCollect ? COLORS.accepted : getColor(status);
+          const cancelled = isCalendarHistory(status);
+          const historyLabel = calendarHistoryLabel(status);
+          const color = cancelled ? COLORS.cancelled : isAdminPersonal ? COLORS.personal : isBooking ? COLORS.booking : isAirbnb ? COLORS.airbnb : cashToCollect ? COLORS.accepted : getColor(status);
           // Les demandes directes en attente de paiement utilisent un vert clair
           // opaque avec un texte foncé. Ne jamais modifier Booking/Airbnb ni
           // les statuts déjà payés.
@@ -339,11 +351,11 @@ export default function CalendarAdmin({
                 ? "Booking"
                 : isAirbnb
                   ? "Airbnb"
-                  : status === "pending" ? "Demande" : "Direct";
+                  : ["pending", "refused"].includes(status) ? "Demande" : "Direct";
           const name = [reservation.guest_first_name, reservation.guest_last_name].filter(Boolean).join(" ") || "Client";
           return {
             id: reservation.id,
-            title: `${prefix} - ${name}${cashToCollect ? " · Espèces à encaisser" : ""}${price ? ` · ${formatMoney(price)}` : ""}`,
+            title: `${prefix} - ${name}${historyLabel ? ` · ${historyLabel}` : ""}${!cancelled && cashToCollect ? " · Espèces à encaisser" : ""}${price ? ` · ${formatMoney(price)}` : ""}`,
             start: reservation.start_date,
             end: reservation.end_date,
             backgroundColor: color,
@@ -351,6 +363,7 @@ export default function CalendarAdmin({
             textColor: isAwaitingDirectPayment ? "#14532d" : undefined,
             extendedProps: {
               type: "booking_request",
+              cancelledOrder: cancelled ? 1 : 0,
               reservation,
             },
           };
@@ -376,9 +389,18 @@ export default function CalendarAdmin({
         extendedProps: { type: "admin_block", block },
       }));
 
-      setEvents([...externalEvents, ...directEvents, ...blockEvents]);
+      // Ne masquer l'ICS que si sa fiche liée active couvre exactement la période.
+      // Une fiche annulée ou une période modifiée non rapprochée ne masque jamais la source.
+      const visibleExternal = externalEvents.filter(event => !(externalActions || []).some(action =>
+        action.status === "applied" && action.source === event.extendedProps.source && action.uid === event.extendedProps.uid
+        && (Array.isArray(action.created_booking_ids) ? action.created_booking_ids : []).some(id => directEvents.some(local => local.id === id
+          && !isCalendarHistory(local.extendedProps.reservation.status)
+          && [action.source, `${action.source}_import`].includes(local.extendedProps.reservation.source)
+          && local.start === event.start && local.end === event.end))));
+      setEvents([...visibleExternal, ...directEvents, ...blockEvents]);
       await loadExternalConflicts();
     } catch (error) {
+      setUnavailableDates(null);
       setExternalCalendarWarnings(["Impossible de vérifier les calendriers Booking/Airbnb actuellement."]);
       alert("Erreur calendrier : " + error.message);
     }
@@ -555,6 +577,11 @@ export default function CalendarAdmin({
   }
 
   function openSelectedPeriod(selectionInfo) {
+    if (isAdminDateSelectionBlocked(selectionInfo.startStr, selectionInfo.endStr, unavailableDates, events)) {
+      setPendingRangeStart(null);
+      alert("Ces dates sont déjà occupées ou bloquées. Choisis une autre période ; une arrivée le jour d’un départ reste possible.");
+      return;
+    }
     const computedTotal = computeTotal(selectionInfo.startStr, selectionInfo.endStr);
     setSelectedExternalEvent(null);
     setSelectedCalendarReservation(null);
@@ -586,7 +613,9 @@ export default function CalendarAdmin({
     }
     const clickedDate = parseLocalDate(info.dateStr);
     if (!clickedDate) return;
-
+    // Ne pas juger une date isolée : elle peut être la borne de DEPART
+    // d'un séjour. Le contrôle [arrivée, départ) est appliqué seulement
+    // une fois la période complète choisie dans openSelectedPeriod().
     setSelectedExternalEvent(null);
     setEditingReservation(null);
 
@@ -623,21 +652,20 @@ export default function CalendarAdmin({
     if (!effectiveStartDate || !effectiveEndDate || effectiveEndDate <= effectiveStartDate) {
       return alert("La période de réservation est invalide.");
     }
+    if (!(editingReservation?.id && effectiveStartDate === String(editingReservation.start_date || "").slice(0, 10) && effectiveEndDate === String(editingReservation.end_date || "").slice(0, 10))
+      && isAdminDateSelectionBlocked(effectiveStartDate, effectiveEndDate, unavailableDates, events, editingReservation?.id || null)) {
+      return alert("Ces dates sont déjà occupées ou bloquées. Choisis une autre période ; une arrivée le jour d’un départ reste possible.");
+    }
 
     try {
       if (selectionForm.action === "block") {
-        const { error } = await supabase.from("calendar_blocks").insert([
-          {
-            title: selectionForm.title || "Blocage admin",
-            start_date: effectiveStartDate,
-            end_date: effectiveEndDate,
-            notes: selectionForm.notes || null,
-            source: "admin",
-            status: "blocked",
-          },
-        ]);
-
-        if (error) throw error;
+        const response = await fetch("/.netlify/functions/admin-create-calendar-block", {
+          method: "POST",
+          headers: await getAdminFetchHeaders(),
+          body: JSON.stringify({ startDate: effectiveStartDate, endDate: effectiveEndDate, title: selectionForm.title || "Blocage admin", notes: selectionForm.notes || null }),
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(result.error || "Création de blocage impossible.");
         alert("Dates bloquées.");
       }
 
@@ -819,7 +847,7 @@ export default function CalendarAdmin({
         }]
       : [];
 
-    const visualEvents = events.map((event) => {
+    const visualEvents = events.filter(event => showCancelled || !isCalendarHistory(event.extendedProps?.reservation?.status)).map((event) => {
       if (!isVisualHalfDayEvent(event)) return event;
 
       const sourceStart = String(getSourceStart(event) || "").slice(0, 10);
@@ -836,6 +864,7 @@ export default function CalendarAdmin({
         display: "block",
         extendedProps: {
           ...event.extendedProps,
+          cancelledOrder: isCalendarHistory(event.extendedProps?.reservation?.status) ? 1 : 0,
           real_start_date: sourceStart || event.start,
           real_end_date: sourceEnd || event.end,
           calendar_display_title: event.title,
@@ -844,10 +873,10 @@ export default function CalendarAdmin({
     });
 
     return [...selectedRangeEvent, ...visualEvents];
-  }, [events, selectedPeriod]);
+  }, [events, selectedPeriod, showCancelled]);
 
   const calendarSummary = useMemo(() => {
-    const bookings = events.filter((event) => event.extendedProps?.type === "booking_request");
+    const bookings = events.filter((event) => event.extendedProps?.type === "booking_request" && !isCalendarHistory(event.extendedProps?.reservation?.status));
     const sourceOf = (event) => String(event.extendedProps?.reservation?.source || "").toLowerCase();
     const platformBookings = bookings.filter((event) => /booking|airbnb/.test(sourceOf(event)));
     const direct = bookings.filter((event) => ["website", "direct", "", "admin_client"].includes(sourceOf(event))).length;
@@ -876,6 +905,7 @@ export default function CalendarAdmin({
     { color: COLORS.airbnb, label: "Airbnb" },
     { color: COLORS.personal, label: "Réservation personnelle" },
     { color: COLORS.admin_block, label: "Dates bloquées" },
+    { color: COLORS.cancelled, label: "Annulée / Refusée (non bloquante)" },
     { color: COLORS.price, label: "Tarif spécifique / saison" },
   ];
 
@@ -917,11 +947,13 @@ export default function CalendarAdmin({
             height="auto"
             fixedWeekCount={false}
             expandRows={true}
-            dayMaxEventRows={5}
+            dayMaxEventRows={mode === "housekeeping" ? 5 : false}
+            eventOrder="cancelledOrder,start,-duration,title"
+            eventOrderStrict={true}
             buttonText={{ today: "Aujourd’hui", month: "Mois" }}
             events={calendarEvents}
             selectable={mode !== "housekeeping"}
-            selectAllow={(selectInfo) => mode !== "housekeeping" && !selectionStartsBeforeToday(selectInfo)}
+            selectAllow={(selectInfo) => mode !== "housekeeping" && !selectionStartsBeforeToday(selectInfo) && !isAdminDateSelectionBlocked(selectInfo.startStr, selectInfo.endStr, unavailableDates, events)}
             selectMirror={true}
             select={handleDateSelect}
             dateClick={handleDateClick}
@@ -932,6 +964,7 @@ export default function CalendarAdmin({
               return [
                 "fc-reservation-half-day",
                 `fc-reservation-${arg.event.extendedProps.type}`,
+                ...(isCalendarHistory(arg.event.extendedProps.reservation?.status) ? ["fc-reservation-cancelled"] : []),
               ];
             }}
             eventDidMount={mountCalendarEvent}
@@ -1060,6 +1093,7 @@ export default function CalendarAdmin({
         />
       )}
 
+      {mode === "admin" && <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 13, margin: "8px 0" }}><input type="checkbox" checked={showCancelled} onChange={(event) => setShowCancelled(event.target.checked)} /> Afficher les réservations annulées et demandes refusées</label>}
       <CalendarLegend items={legendItems} />
 
 

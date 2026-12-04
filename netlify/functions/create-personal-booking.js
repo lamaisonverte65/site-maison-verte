@@ -4,6 +4,7 @@ import { createClient } from "@supabase/supabase-js";
 import { ADMIN_PERMISSIONS } from "../../shared/adminPermissions.js";
 import { authorizationResponse, authorizeAdminRequest } from "./_lib/admin-auth.js";
 import { DATE_CONFLICT_MESSAGE, isBookingDateConflictError } from "./_lib/public-booking-request.js";
+import { ensureAdminPeriodAvailable, ADMIN_DATE_CONFLICT } from "./_lib/admin-availability.js";
 import { calculatePublicBookingQuote, quoteToBookingMoney } from "./_lib/booking-quote.js";
 import { resendEmail } from "./_lib/resend-email.js";
 import { normalizeGuestLanguage, emailLanguageForAudience, appendGuestLanguage } from "../../shared/guestLocale.js";
@@ -367,6 +368,7 @@ export async function handler(event) {
     const bookingKind = normalizeBookingKind(body.bookingKind);
     const paymentMethod = adminBookingPaymentMode(bookingKind, body.paymentMethod);
     const notificationsEnabled = body.sendInfoEmail !== false && Boolean(cleanText(body.email));
+    await ensureAdminPeriodAvailable(supabase, startDate, endDate, { allowMatchingExternalSource: ["booking", "airbnb"].includes(bookingKind) ? bookingKind : null });
     const specialAccommodation = bookingKind === "site" && body.total !== null && body.total !== undefined && body.total !== ""
       ? Number(body.total)
       : null;
@@ -560,6 +562,7 @@ export async function handler(event) {
     return { statusCode: 200, body: JSON.stringify({ success: true, booking, emailWarning }) };
   } catch (error) {
     console.error("Erreur create-personal-booking :", error);
+    if (error.code === ADMIN_DATE_CONFLICT) return { statusCode: 409, body: JSON.stringify({ code: ADMIN_DATE_CONFLICT, error: error.message }) };
     if (isBookingDateConflictError(error)) {
       return { statusCode: 409, body: JSON.stringify({ code: "DATE_CONFLICT", error: DATE_CONFLICT_MESSAGE }) };
     }

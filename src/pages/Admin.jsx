@@ -19,6 +19,8 @@ import {
   buildRefundSubmission,
   sendDecisionEmail,
   logBookingEvent,
+  completeDecisionNotification,
+  decisionNotificationMessage,
 } from "../services/bookingActionsService";
 
 import AdminLogin from "./AdminLogin";
@@ -53,6 +55,7 @@ import { usePaymentData } from "../hooks/usePaymentData";
 import { useAdminStats } from "../hooks/useAdminStats";
 import { useNavigationContext } from "../hooks/useNavigationContext";
 import { resolveCustomerForBooking } from "../utils/adminRecordLinks";
+import { contactIdentity } from "../utils/customerVCard";
 import { useCommunicationData } from "../hooks/useCommunicationData";
 import { useCrmData } from "../hooks/useCrmData";
 import { useAdminPermissions } from "../hooks/useAdminPermissions";
@@ -394,24 +397,24 @@ export default function Admin() {
         const daysBeforeArrival = daysUntil(request.start_date);
         const acceptanceContext = buildInitialCheckoutAcceptanceContext(checkoutSession, daysBeforeArrival);
 
-        await sendDecisionEmail(supabase, request, "accepted", values.message);
-
-        await logBookingEvent(
-          supabase,
-          request.id,
-          "booking_accepted",
-          "Demande acceptée",
-          acceptanceContext.eventMessage,
-          acceptanceContext.eventMetadata,
-        );
-        alert("Demande acceptée, lien Stripe créé et email envoyé.");
+        const notification = await completeDecisionNotification({
+          send: async () => await sendDecisionEmail(supabase, request, "accepted", values.message),
+          record: (status) => logBookingEvent(
+            supabase, request.id, "booking_accepted", "Demande acceptée",
+            status === "sent" ? acceptanceContext.eventMessage : `Lien de paiement créé. Tarif proposé : ${acceptanceContext.totalPrice} €`,
+            { ...acceptanceContext.eventMetadata, notification_status: status },
+          ),
+        });
+        alert(decisionNotificationMessage("Demande acceptée, lien Stripe créé.", notification));
       }
 
       if (modal.type === "refuse") {
         await applyManualBookingDecision(supabase, request, "refused");
-        await sendDecisionEmail(supabase, request, "refused", values.message);
-        await logBookingEvent(supabase, request.id, "booking_refused", "Demande refusée", values.message, {});
-        alert("Demande refusée et email envoyé.");
+        const notification = await completeDecisionNotification({
+          send: async () => await sendDecisionEmail(supabase, request, "refused", values.message),
+          record: (status) => logBookingEvent(supabase, request.id, "booking_refused", "Demande refusée", values.message, { notification_status: status }),
+        });
+        alert(decisionNotificationMessage("Demande refusée.", notification));
       }
 
       if (modal.type === "confirm") {
@@ -421,9 +424,11 @@ export default function Admin() {
           .in("status", ["pending", "accepted"])
           .lt("start_date", request.end_date)
           .gt("end_date", request.start_date);
-        await sendDecisionEmail(supabase, request, "confirmed", values.message);
-        await logBookingEvent(supabase, request.id, "booking_confirmed_manual", "Réservation confirmée manuellement", values.message, {});
-        alert("Réservation confirmée.");
+        const notification = await completeDecisionNotification({
+          send: async () => await sendDecisionEmail(supabase, request, "confirmed", values.message),
+          record: (status) => logBookingEvent(supabase, request.id, "booking_confirmed_manual", "Réservation confirmée manuellement", values.message, { notification_status: status }),
+        });
+        alert(decisionNotificationMessage("Réservation confirmée.", notification));
       }
 
       if (modal.type === "cancel") {
@@ -501,6 +506,47 @@ export default function Admin() {
     if (error) throw error;
     await loadAdminData();
     return data;
+  }
+
+  async function importCustomerContacts(incoming = []) {
+    if (!Array.isArray(incoming) || incoming.length > 3000) throw new Error("Liste de contacts invalide.");
+    // Fresh database read before insertion: the preview may be stale.
+    const existing = [];
+    const pageSize = 500;
+    for (let offset = 0; ; offset += pageSize) {
+      const { data, error } = await supabase.from("customers").select("id,first_name,last_name,email,phone").order("id").range(offset, offset + pageSize - 1);
+      if (error) throw error;
+      existing.push(...(data || []));
+      if ((data || []).length < pageSize) break;
+      if (offset > 20000) throw new Error("Trop de clients pour vérifier les doublons.");
+    }
+    const ids = existing.map(contactIdentity);
+    const newRows = [];
+    let skipped = 0;
+    for (const contact of incoming) {
+      const id = contactIdentity(contact);
+      const duplicate = ids.some((x) =>
+        (id.customerId && id.customerId === x.customerId) ||
+        (id.email && x.email && id.email === x.email) ||
+        (id.phone && x.phone && id.phone === x.phone) ||
+        (id.name !== "|" && id.name === x.name)
+      );
+      if (duplicate || !String(contact.firstName || "").trim() || !String(contact.lastName || "").trim()) { skipped++; continue; }
+      const safe = (v, max = 255) => String(v || "").trim().slice(0, max) || null;
+      newRows.push({ first_name: safe(contact.firstName), last_name: safe(contact.lastName),
+        email: safe(contact.email), phone: safe(contact.phone), address: safe(contact.address, 1000),
+        postal_code: safe(contact.postalCode, 30), city: safe(contact.city), country: safe(contact.country),
+        source: "smartphone_import", booking_count: 0, marketing_consent: false });
+      ids.push(id);
+    }
+    let added = 0;
+    for (let i = 0; i < newRows.length; i += 50) {
+      const { error } = await supabase.from("customers").insert(newRows.slice(i, i + 50));
+      if (error) throw new Error(`Import interrompu après ${added} fiche(s) : ${error.message}`);
+      added += Math.min(50, newRows.length - i);
+    }
+    await loadAdminData();
+    return { added, skipped };
   }
 
   async function deleteCustomer(customer) {
@@ -718,6 +764,7 @@ export default function Admin() {
     update: updateCustomer,
     bulkEmail,
     add: addCustomer,
+    importContacts: importCustomerContacts,
     delete: deleteCustomer,
     selectReservation: (request) => navigation.openReservation(request, "customers"),
   };
@@ -903,6 +950,7 @@ export default function Admin() {
           customerFilter={customerFilter}
           onCustomerFilterChange={setCustomerFilter}
           customers={customers}
+          bookingRequests={bookingRequests}
           filteredCustomers={filteredCustomers}
           customerSort={customerSort}
           customerReservations={customerReservations}

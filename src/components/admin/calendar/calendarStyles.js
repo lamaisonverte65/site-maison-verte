@@ -99,6 +99,14 @@ export const calendarCss = `
           text-overflow: ellipsis !important;
         }
 
+        .calendar-admin-calendar .fc-reservation-cancelled {
+          border: 1px dashed #9ca3af !important;
+          box-shadow: none !important;
+        }
+        .calendar-admin-calendar .fc-reservation-cancelled .fc-event-main {
+          color: #374151 !important;
+        }
+
         .calendar-admin-calendar .fc-bg-event {
           opacity: 1 !important;
           border-radius: 14px;
