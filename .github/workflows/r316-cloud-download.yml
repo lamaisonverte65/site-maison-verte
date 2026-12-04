@@ -1,0 +1,136 @@
+name: R31.6 - Recuperation pCloud vers PC
+
+on:
+  workflow_dispatch:
+    inputs:
+      selection:
+        description: Sauvegardes a recuperer (latest = derniere, previous = avant-derniere, both = les deux)
+        required: true
+        type: choice
+        default: both
+        options:
+          - latest
+          - previous
+          - both
+
+permissions:
+  contents: read
+
+# Meme groupe que le producteur R31.5 : pas de lecture pendant une rotation.
+concurrency:
+  group: lmv-r315-cloud-rolling
+  cancel-in-progress: false
+
+jobs:
+  retrieve:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Installer rclone
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y rclone
+
+      - name: Recuperer et verifier les sauvegardes age (lecture seule)
+        shell: bash
+        env:
+          SELECTION: ${{ inputs.selection }}
+          PCLOUD_TOKEN: ${{ secrets.PCLOUD_TOKEN }}
+          RCLONE_CRYPT_PASSWORD: ${{ secrets.RCLONE_CRYPT_PASSWORD }}
+          RCLONE_CRYPT_PASSWORD2: ${{ secrets.RCLONE_CRYPT_PASSWORD2 }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          : "${PCLOUD_TOKEN:?Secret PCLOUD_TOKEN manquant}"
+          : "${RCLONE_CRYPT_PASSWORD:?Secret RCLONE_CRYPT_PASSWORD manquant}"
+          : "${RCLONE_CRYPT_PASSWORD2:?Secret RCLONE_CRYPT_PASSWORD2 manquant}"
+          case "$SELECTION" in latest|previous|both) ;; *) echo 'Selection invalide' >&2; exit 2 ;; esac
+
+          export RCLONE_CONFIG_LMVPCLOUD_TYPE=pcloud
+          export RCLONE_CONFIG_LMVPCLOUD_TOKEN="$PCLOUD_TOKEN"
+          export RCLONE_CONFIG_LMVPCLOUD_HOSTNAME=eapi.pcloud.com
+          export RCLONE_CONFIG_LMVCRYPT_TYPE=crypt
+          export RCLONE_CONFIG_LMVCRYPT_REMOTE='LMVPCLOUD:La Maison Verte/Backups_Chiffres'
+          export RCLONE_CONFIG_LMVCRYPT_PASSWORD="$RCLONE_CRYPT_PASSWORD"
+          export RCLONE_CONFIG_LMVCRYPT_PASSWORD2="$RCLONE_CRYPT_PASSWORD2"
+          export RCLONE_CONFIG_LMVCRYPT_FILENAME_ENCRYPTION=standard
+          export RCLONE_CONFIG_LMVCRYPT_DIRECTORY_NAME_ENCRYPTION=true
+
+          ROOT='LMVCRYPT:R315_VERSIONS'
+          OUT="$RUNNER_TEMP/lmv-r316-download"
+          [[ ! -e "$OUT" ]] || { echo 'Destination locale deja presente' >&2; exit 1; }
+          mkdir -p "$OUT"
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+
+          # Ne jamais envoyer de donnees, modifier, purger ou deplacer le remote.
+          entries="$(rclone lsf "$ROOT" --dirs-only --max-depth 1 --retries 5)"
+          completed=()
+          while IFS= read -r entry; do
+            id="${entry%/}"
+            [[ "$id" =~ ^20[0-9]{2}-[01][0-9]-[0-3][0-9]_[0-2][0-9][0-5][0-9][0-5][0-9]Z$ ]] || continue
+            # La seed historique utilise un format different, non pris en charge.
+            if [[ "$id" == '2026-11-24_150933Z' ]]; then
+              echo "IGNORE : format historique $id"; continue
+            fi
+            # Un dossier sans marqueur n'est pas une sauvegarde terminee.
+            # Une erreur de lecture du listing ou d'un marqueur present est fatale.
+            files="$(rclone lsf "$ROOT/$id" --files-only --max-depth 1 --retries 5)"
+            if ! grep -Fxq '_SUCCESS' <<< "$files"; then
+              echo "IGNORE : sans marqueur $id"; continue
+            fi
+            marker="$(rclone cat "$ROOT/$id/_SUCCESS" --retries 5)"
+            if ! grep -Fxq 'format=R315_AGE_V1' <<< "$marker" ||
+               ! grep -Fxq "backup_id=$id" <<< "$marker" ||
+               ! grep -Eq '^sha256_manifest=[a-f0-9]{64}$' <<< "$marker"; then
+              echo "Marqueur invalide pour $id : abandon" >&2; exit 1
+            fi
+            printf '%s\n' "$marker" > "$scratch/$id.marker"
+            completed+=("$id")
+          done <<< "$entries"
+          (( ${#completed[@]} >= 1 )) || { echo 'Aucune version R315_AGE_V1 terminee' >&2; exit 1; }
+          mapfile -t ordered < <(printf '%s\n' "${completed[@]}" | LC_ALL=C sort -ru)
+          case "$SELECTION" in
+            latest) selected=("${ordered[0]}") ;;
+            previous|both)
+              (( ${#ordered[@]} >= 2 )) || { echo 'Moins de deux versions terminees : abandon' >&2; exit 1; }
+              if [[ "$SELECTION" == previous ]]; then selected=("${ordered[1]}"); else selected=("${ordered[0]}" "${ordered[1]}"); fi ;;
+          esac
+
+          for id in "${selected[@]}"; do
+            folder="$OUT/$id"
+            mkdir "$folder"
+            # Liste blanche fixe : aucun fichier supplementaire n'est telecharge.
+            for f in 01_Supabase.tar.gz.age 02_Stripe.tar.gz.age SHA256_ENCRYPTED.txt INFO.txt _SUCCESS; do
+              rclone copyto "$ROOT/$id/$f" "$folder/$f" --retries 5 --low-level-retries 10 --retries-sleep 15s
+              [[ -s "$folder/$f" ]] || { echo "Fichier vide : $id/$f" >&2; exit 1; }
+            done
+            [[ "$(cat "$folder/_SUCCESS")" == "$(cat "$scratch/$id.marker")" ]] || { echo 'Marqueur modifie : abandon' >&2; exit 1; }
+            grep -Fxq "backup_id=$id" "$folder/INFO.txt" || { echo 'Identifiant INFO incorrect' >&2; exit 1; }
+            grep -Fxq 'source=production' "$folder/INFO.txt" || { echo 'Origine INFO incorrecte' >&2; exit 1; }
+            manifest_hash="$(sha256sum "$folder/SHA256_ENCRYPTED.txt" | awk '{print $1}')"
+            grep -Fxq "sha256_manifest=$manifest_hash" "$folder/_SUCCESS" || { echo 'SHA256 du manifeste incorrect' >&2; exit 1; }
+            # Compare un manifeste regenere sur les deux noms attendus : aucun chemin distant execute.
+            (cd "$folder" && sha256sum 01_Supabase.tar.gz.age 02_Stripe.tar.gz.age) > "$scratch/expected.sha"
+            cmp -s "$scratch/expected.sha" "$folder/SHA256_ENCRYPTED.txt" || { echo 'SHA256 des archives incorrect' >&2; exit 1; }
+            for f in 01_Supabase.tar.gz.age 02_Stripe.tar.gz.age; do
+              [[ "$(head -c 21 "$folder/$f")" == 'age-encryption.org/v1' ]] || { echo "Entete age incorrecte : $f" >&2; exit 1; }
+            done
+            echo "RECUPEREE ET VERIFIEE : $id"
+            du -h "$folder/"*.age
+            printf '### Sauvegarde verifiee : %s (UTC)\n\n' "$id" >> "$GITHUB_STEP_SUMMARY"
+          done
+          printf 'Nombre de versions recuperees : %s. Archives toujours chiffrees avec age.\n' "${#selected[@]}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publier uniquement les sauvegardes age verifiees
+        uses: actions/upload-artifact@v6
+        with:
+          name: LMV_R316_PCLOUD_${{ github.run_id }}
+          path: ${{ runner.temp }}/lmv-r316-download/
+          if-no-files-found: error
+          retention-days: 14
+          include-hidden-files: false
+          compression-level: 0
