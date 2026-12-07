@@ -51,7 +51,7 @@ test("Reservation edit: save/cancel remain together after fields and financial p
 });
 
 test("Reservation edit preserves V4.10 financial preview and read-only status", () => {
-  assert.match(reservation, /isV410 \? \([\s\S]*?lecture seule/);
+  assert.match(reservation, /\{\(isV410 \|\| isPlatform\) \? \(\s*<div[^\r\n]*lecture seule/);
   assert.match(reservation, /preview \? <button[\s\S]*?onClick=\{onSave\}[\s\S]*?Confirmer les modifications/);
   assert.match(reservation, /: <button[\s\S]*?onClick=\{onPreview\}[\s\S]*?Calculer les modifications/);
   assert.match(reservation, /Aucun paiement ni remboursement n’est déclenché automatiquement/);

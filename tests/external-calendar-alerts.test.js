@@ -67,98 +67,21 @@ test("failed claims are not returned for email sending", async () => {
   assert.deepEqual(result, []);
 });
 
-test("scheduled synchronization persists only stable external occupation identity and dates", async () => {
-  const batches = [];
-  const retirements = [];
-  const repository = {
-    async upsertOccupancies(rows) { batches.push(rows); },
-    async retireUnseenOccupancies(source, seenAt) { retirements.push({ source, seenAt }); },
-  };
-  const result = await persistExternalOccupancies(repository, [
-    {
-      source: "booking", external_uid: "uid-booking", start_date: "2026-09-01", end_date: "2026-09-05",
-      guest_name: "Must not persist", phone: "+33600000000", price: 900,
-    },
-    {
-      source: "airbnb", external_uid: "uid-airbnb", start_date: "2026-10-01", end_date: "2026-10-03",
-      message: "Must not persist", payout: 500,
-    },
-  ], "2026-08-28T12:00:00.000Z");
-
-  const expected = [
-    {
-      source: "booking", external_uid: "uid-booking", start_date: "2026-09-01", end_date: "2026-09-05",
-      is_current: true, last_seen_at: "2026-08-28T12:00:00.000Z", updated_at: "2026-08-28T12:00:00.000Z",
-    },
-    {
-      source: "airbnb", external_uid: "uid-airbnb", start_date: "2026-10-01", end_date: "2026-10-03",
-      is_current: true, last_seen_at: "2026-08-28T12:00:00.000Z", updated_at: "2026-08-28T12:00:00.000Z",
-    },
-  ];
-  assert.deepEqual(result, expected);
-  assert.deepEqual(batches, [[expected[0]], [expected[1]]]);
-  assert.deepEqual(retirements, [
-    { source: "booking", seenAt: "2026-08-28T12:00:00.000Z" },
-    { source: "airbnb", seenAt: "2026-08-28T12:00:00.000Z" },
-  ]);
-  assert.doesNotMatch(JSON.stringify(result), /guest|phone|price|message|payout/i);
+test("atomic persistence sends only identity, dates, source and explicit cancellation UIDs", async () => {
+  const batches=[];
+  const repo={async applySnapshot(source,rows,explicit,seenAt,today){batches.push({source,rows,explicit,seenAt,today});return {accepted:true,confirmed_missing:source==="booking"?["old"]:[],pending_missing:[],suspicious:false};}};
+  const result=await persistExternalOccupancies(repo,[{source:"booking",external_uid:"uid-booking",start_date:"2026-09-01",end_date:"2026-09-05",guest_name:"secret"},{source:"airbnb",external_uid:"uid-airbnb",start_date:"2026-10-01",end_date:"2026-10-03",payout:500}],"2026-08-28T12:00:00.000Z",["booking","airbnb"],{today:"2026-08-28",cancelledUids:new Set(["booking\u0000old"])});
+  assert.deepEqual(batches.map(b=>b.source),["booking","airbnb"]);assert.deepEqual(batches[0].explicit,["old"]);assert.deepEqual(batches[0].rows,[{external_uid:"uid-booking",start_date:"2026-09-01",end_date:"2026-09-05"}]);
+  assert.deepEqual([...result.confirmedMissing],["booking\u0000old"]);assert.doesNotMatch(JSON.stringify(batches),/guest|payout|secret/);
 });
-
-test("external occupation persistence is idempotent per source and UID and rejects malformed rows", async () => {
-  const batches = [];
-  const repository = {
-    async upsertOccupancies(rows) { batches.push(rows); },
-    async retireUnseenOccupancies() {},
-  };
-  const rows = await persistExternalOccupancies(repository, [
-    { source: "booking", external_uid: "same", start_date: "2026-09-01", end_date: "2026-09-05" },
-    { source: "booking", external_uid: "same", start_date: "2026-09-01", end_date: "2026-09-06" },
-    { source: "other", external_uid: "bad", start_date: "2026-09-01", end_date: "2026-09-02" },
-    { source: "airbnb", external_uid: "", start_date: "2026-09-01", end_date: "2026-09-02" },
-  ], "2026-08-28T12:00:00.000Z");
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].end_date, "2026-09-06");
-  assert.equal(batches.length, 1);
+test("a first missing snapshot is pending, not a confirmed cancellation",async()=>{
+  const result=await persistExternalOccupancies({applySnapshot:async()=>({accepted:true,confirmed_missing:[],pending_missing:["old"],suspicious:false})},[],"2026-08-28T12:00:00Z",["booking"],{today:"2026-08-28"});
+  assert.equal(result.confirmedMissing.size,0);assert.deepEqual([...result.pendingMissing],["booking\u0000old"]);
 });
-
-test("a successful empty source retires older rows without inventing an occupation", async () => {
-  const operations = [];
-  const repository = {
-    async upsertOccupancies(rows) { operations.push({ kind: "upsert", rows }); },
-    async retireUnseenOccupancies(source, seenAt) { operations.push({ kind: "retire", source, seenAt }); },
-  };
-
-  const rows = await persistExternalOccupancies(
-    repository,
-    [],
-    "2026-08-28T12:00:00.000Z",
-    ["booking"],
-  );
-
-  assert.deepEqual(rows, []);
-  assert.deepEqual(operations, [{
-    kind: "retire", source: "booking", seenAt: "2026-08-28T12:00:00.000Z",
-  }]);
+test("stale snapshot is ignored and unavailable provider is not persisted",async()=>{
+  const calls=[];const result=await persistExternalOccupancies({applySnapshot:async source=>{calls.push(source);return {accepted:false};}},[],"2026-08-28T12:00:00Z",["booking"],{today:"2026-08-28"});
+  assert.deepEqual(calls,["booking"]);assert.deepEqual(result.successfulSources,[]);
 });
-
-test("an unsuccessful source is never retired", async () => {
-  const operations = [];
-  const repository = {
-    async upsertOccupancies(rows) { operations.push({ kind: "upsert", rows }); },
-    async retireUnseenOccupancies(source) { operations.push({ kind: "retire", source }); },
-  };
-
-  await persistExternalOccupancies(
-    repository,
-    [{ source: "booking", external_uid: "uid-booking", start_date: "2026-09-01", end_date: "2026-09-05" }],
-    "2026-08-28T12:00:00.000Z",
-    ["booking"],
-  );
-
-  assert.deepEqual(operations.map((operation) => operation.kind), ["upsert", "retire"]);
-  assert.equal(operations.some((operation) => operation.source === "airbnb"), false);
-});
-
 test("a source that fails after a partial parse contributes no rows and is not reconciled", async () => {
   const events = {
     valid: {

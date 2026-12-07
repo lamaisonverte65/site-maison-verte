@@ -256,6 +256,9 @@ export async function handler(event) {
     const requestedStatus = fieldProvided(body, "status") ? normalizeStatus(body.status, null) : existingStatus;
     const isExistingV410 = existingBookingKind === "site" && hasV410FinancialSnapshot(existingBooking);
 
+    if (["booking", "airbnb"].includes(existingBookingKind) && requestedStatus !== existingStatus) {
+      return { statusCode: 400, body: JSON.stringify({ error: "Utiliser les actions métier pour modifier le statut d'une réservation externe." }) };
+    }
     if (isExistingV410 && requestedBookingKind !== existingBookingKind) {
       return { statusCode: 400, body: JSON.stringify({ error: "Le type d’une réservation V4.10 est verrouillé." }) };
     }

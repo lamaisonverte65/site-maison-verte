@@ -7,10 +7,10 @@ import { isAdminDateSelectionBlocked } from '../src/utils/adminDateAvailability.
 const today = '2026-12-04';
 const action = { id: 'a', uid: 'uid-booking', source: 'booking', action: 'manual_periods', status: 'applied', is_active: true, start_date: '2026-12-04', end_date: '2026-12-06', created_booking_ids: ['b'], created_block_ids: [] };
 const booking = { id: 'b', source: 'booking_import', status: 'confirmed', start_date: '2026-12-04', end_date: '2026-12-06', nights: 2, guest_first_name: 'Nicolas', guest_last_name: 'Evrard', internal_notes: 'keep', amount_paid: 0 };
-const current = (occupations = [], successfulSources = ['booking']) => ({ occupations, successfulSources, uids: new Set(occupations.map(o => `${o.source}\u0000${o.external_uid}`)) });
+const current = (occupations = [], successfulSources = ['booking'], confirmed = true) => ({ occupations, successfulSources, uids: new Set(occupations.map(o => `${o.source}\u0000${o.external_uid}`)), confirmedMissing: new Set(confirmed ? successfulSources.filter(s => !occupations.some(o=>o.source===s && o.external_uid===action.uid)).map(s=>`${s}\u0000${action.uid}`) : []) });
 const occupation = (start_date = action.start_date, end_date = action.end_date, external_uid = action.uid, source = 'booking') => ({ source, external_uid, start_date, end_date });
 const plan = (actions = [action], bookings = [booking], feed = current(), date = today) => planExternalBookingSync(actions, bookings, feed, date);
-for (const kind of ['manual_periods','convert','split']) test(`SYNC-01 cancellation on successful missing ${kind} only changes status`, () => {
+for (const kind of ['manual_periods','convert','split']) test(`SYNC-02 cancellation on confirmed missing ${kind} only changes status`, () => {
   const result = plan([{ ...action, action: kind }]);
   assert.equal(result.changes.length, 1);
   assert.deepEqual(result.changes[0].patch, { status: 'cancelled' });
@@ -54,30 +54,70 @@ test('UID replacement does not automatically transfer identity; new UID still oc
   const result=plan([action],[booking],current([occupation('2026-12-04','2026-12-07','new-uid')]));
   assert.equal(result.changes[0].kind,'cancel');assert.ok(result.reviews.some(r=>r.reason==='possible_replacement_uid'));
 });
-test('reappearance is flagged, not automatically reactivated',()=> {
-  const result=plan([action],[{...booking,status:'cancelled'}],current([occupation()]));
-  assert.equal(result.changes.length,0); assert.ok(result.reviews.some(r=>r.reason==='cancelled_uid_present_again'));
+const stamp = '2026-12-04T21:20:18.619Z';
+const cancelledBooking = { ...booking, status:'cancelled',cancelled_at:stamp,autoCancellation:{source:'booking',external_uid:action.uid,previous:{status:'confirmed',start_date:booking.start_date,end_date:booking.end_date},changes:{status:'cancelled'},synchronized_at:stamp} };
+test('first missing snapshot is not cancellation; a return before confirmation is a no-op',()=> {
+  assert.equal(plan([action],[booking],current([],['booking'],false)).changes.length,0);
+  assert.equal(plan([action],[booking],current([occupation()])).changes.length,0);
+});
+test('same UID returns after verified automatic cancellation: restore original status only',()=> {
+  const result=plan([action],[cancelledBooking],current([occupation()]));
+  assert.equal(result.changes.length,1); assert.equal(result.changes[0].kind,'restore');
+  assert.deepEqual(result.changes[0].patch,{status:'confirmed'});
+  assert.equal(result.changes[0].booking.id,booking.id);
+  assert.equal(result.changes[0].booking.internal_notes,'keep');
+});
+test('restore exact prior status, not systematically confirmed',()=> {
+  const result=plan([action],[{...cancelledBooking,autoCancellation:{...cancelledBooking.autoCancellation,previous:{...cancelledBooking.autoCancellation.previous,status:'paid'}}}],current([occupation()]));
+  assert.deepEqual(result.changes[0].patch,{status:'paid'});
+});
+test('manual or unproven cancellation, wrong source UID, altered timestamp and changed dates require review',()=> {
+  for(const candidate of [{...cancelledBooking,autoCancellation:null},{...cancelledBooking,cancelled_at:'2026-12-05T00:00:00Z'},{...cancelledBooking,autoCancellation:{...cancelledBooking.autoCancellation,external_uid:'different'}}]) {
+    const result=plan([action],[candidate],current([occupation()]));
+    assert.equal(result.changes.length,0); assert.ok(result.reviews.length);
+  }
+  assert.equal(plan([action],[cancelledBooking],current([occupation('2026-12-05','2026-12-08')])).changes.length,0);
+});
+test('manual hold protects a manually restored booking while absent; on return resume tracking',()=> {
+  const held={...booking,external_sync_manual_hold:true};
+  assert.equal(plan([action],[held],current()).changes.length,0);
+  assert.equal(plan([action],[held],current([occupation()])).changes[0].kind,'resume');
+});
+test('confirmed absence does not recreate or reactivate a genuinely cancelled stay',()=> {
+  assert.equal(plan([action],[cancelledBooking],current()).changes.length,0);
 });
 test('present UID without valid occupation is not proof of cancellation',()=> {
   assert.equal(plan([action],[booking],{...current(),uids:new Set(['booking\u0000uid-booking'])}).changes.length,0);
 });
-test('optimistic update failure is not logged or followed by action update', async()=> {
-  const calls=[];
-  const repository={loadBookings:async()=>[booking],updateBooking:async()=>false,logChange:async()=>calls.push('log'),updateActionDates:async()=>calls.push('action')};
+test('optimistic update failure is not counted or followed by a separate write', async()=> {
+  const repository={loadBookings:async()=>[booking],applyChange:async()=>({outcome:'stale'})};
   const result=await reconcileLinkedExternalBookings(repository,[action],current([occupation('2026-12-05','2026-12-08')]),today,'now');
-  assert.deepEqual(calls,[]);assert.equal(result.resized,0);
+  assert.equal(result.resized,0);
 });
 test('repository cancellation preserves personal data and is idempotent',async()=> {
   let state={...booking};const calls=[];
-  const repository={loadBookings:async()=>[state],updateBooking:async(c)=>{state={...state,...c.patch};return true;},logChange:async c=>calls.push(c.kind),updateActionDates:async()=>assert.fail('cancel must not change source dates')};
+  const repository={loadBookings:async()=>[state],applyChange:async(c)=>{state={...state,...c.patch};calls.push(c.kind);return {outcome:'applied'};}};
   assert.equal((await reconcileLinkedExternalBookings(repository,[action],current(),today,'now')).cancelled,1);
   assert.equal((await reconcileLinkedExternalBookings(repository,[action],current(),today,'now')).cancelled,0);
   assert.deepEqual(calls,['cancel']);assert.deepEqual(state,{...booking,status:'cancelled'});
 });
-test('modified reservation already written repairs the source action without rewriting or duplicate log',async()=> {
+test('a conflicting restored stay yields an alert only; no automatic status change',async()=> {
+  const repository={loadBookings:async()=>[cancelledBooking],applyChange:async c=>{assert.equal(c.kind,'restore');return {outcome:'review',reason:'conflicting_occupation'};}};
+  const result=await reconcileLinkedExternalBookings(repository,[action],current([occupation()]),today,'now');
+  assert.equal(result.restored,0);assert.ok(result.reviews.some(r=>r.reason==='conflicting_occupation'));
+  assert.equal(cancelledBooking.status,'cancelled');
+});
+test('restoration is idempotent and restores the original record',async()=> {
+  let state={...cancelledBooking};const calls=[];
+  const repository={loadBookings:async()=>[state],applyChange:async c=>{calls.push(c.kind);state={...state,...c.patch};return {outcome:'applied'};}};
+  assert.equal((await reconcileLinkedExternalBookings(repository,[action],current([occupation()]),today,'now')).restored,1);
+  assert.equal((await reconcileLinkedExternalBookings(repository,[action],current([occupation()]),today,'now')).restored,0);
+  assert.deepEqual(calls,['restore']);assert.equal(state.id,booking.id);assert.equal(state.internal_notes,booking.internal_notes);
+});
+test('already changed booking realigns action dates using the atomic RPC',async()=> {
   const calls=[];const changed={...booking,start_date:'2026-12-05',end_date:'2026-12-08',nights:3};
-  const repository={loadBookings:async()=>[changed],updateBooking:async()=>assert.fail('already updated'),logChange:async()=>assert.fail('no duplicate'),updateActionDates:async()=>calls.push('action')};
-  await reconcileLinkedExternalBookings(repository,[action],current([occupation(changed.start_date,changed.end_date)]),today,'now');assert.deepEqual(calls,['action']);
+  const repository={loadBookings:async()=>[changed],applyChange:async c=>{calls.push(c.kind);assert.equal(c.matchesSource,true);return {outcome:'applied'};}};
+  await reconcileLinkedExternalBookings(repository,[action],current([occupation(changed.start_date,changed.end_date)]),today,'now');assert.deepEqual(calls,['dates']);
 });
 test('valid empty iCal accepted but HTML and truncation rejected',()=> {
   assert.equal(validateExternalCalendarText('BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR'),0);

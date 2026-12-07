@@ -47,6 +47,7 @@ test("AUD-08 : une source indisponible ne peut provoquer une fausse alerte de r�
   const current = {
     uids: new Set(["booking\u0000uid-deja-present"]),
     successfulSources: ["booking"],
+    confirmedMissing: new Set(["booking\u0000uid-disparu", "booking\u0000uid-alerte"]),
   };
   assert.deepEqual(missingActionsFromSuccessfulSources(actions, current).map((row) => row.id), [2]);
   assert.deepEqual(missingActionsFromSuccessfulSources(actions, { uids: new Set(), successfulSources: [] }), []);
@@ -58,7 +59,7 @@ test("AUD-08 : retour d'une source réactive seulement les contrôles de cette s
     { source: "booking", uid: "u2" },
   ];
   assert.deepEqual(missingActionsFromSuccessfulSources(actions, {
-    uids: new Set(["booking\u0000u2"]), successfulSources: ["AIRBNB", "booking"],
+    uids: new Set(["booking\u0000u2"]), successfulSources: ["AIRBNB", "booking"], confirmedMissing: new Set(["airbnb\u0000u1"]),
   }), [actions[0]]);
 });
 
@@ -72,10 +73,9 @@ test("AUD-08 : panne Airbnb conserve ses occupations sans réconciliation ni dis
   }, (v) => v.slice(0, 10));
   const calls = [];
   await persistExternalOccupancies({
-    async upsertOccupancies(rows) { calls.push(["upsert", rows[0].source]); },
-    async retireUnseenOccupancies(source) { calls.push(["retire", source]); },
+    async applySnapshot(source) { calls.push(["snapshot", source]); return {accepted:true}; },
   }, fetched.occupations, "2026-10-28T13:00:00.000Z", fetched.successfulSources);
-  assert.deepEqual(calls, [["upsert", "booking"], ["retire", "booking"]]);
+  assert.deepEqual(calls, [["snapshot", "booking"]]);
   assert.deepEqual(missingActionsFromSuccessfulSources([{ source: "airbnb", uid: "u" }], fetched), []);
 });
 

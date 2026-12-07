@@ -1,4 +1,4 @@
-// SYNC-01: an explicitly linked platform booking follows its source iCal.
+// SYNC-02: reversible state changes only for an explicitly linked provider UID.
 // Never infer identity from dates/name, touch direct bookings, or write finance.
 const kinds = new Set(["convert", "split", "manual_periods"]);
 const active = new Set(["pending", "accepted", "deposit_paid", "paid", "fully_paid", "confirmed"]);
@@ -13,7 +13,8 @@ export function planExternalBookingSync(actions, bookings, current, today) {
   const occupations = new Map((current.occupations || []).map(o => [key(o.source, o.external_uid), o]));
   const byId = new Map(bookings.map(b => [String(b.id), b]));
   const eligible = actions.filter(a => a.is_active === true && a.status === "applied" && kinds.has(a.action) && ["booking", "airbnb"].includes(a.source) && a.uid);
-  const counts = new Map();
+  const counts = new Map(), uidCounts = new Map();
+  for (const a of eligible) { const k = key(a.source, a.uid); uidCounts.set(k, (uidCounts.get(k) || 0) + 1); }
   for (const a of eligible) for (const id of actionBookingIds(a)) counts.set(id, (counts.get(id) || 0) + 1);
   const changes = [], reviews = [];
   for (const a of eligible) {
@@ -26,18 +27,33 @@ export function planExternalBookingSync(actions, bookings, current, today) {
     const platform = rows.filter(b => b.source === `${a.source}_import` || b.source === a.source);
     const candidates = platform.filter(b => active.has(b.status) && valid(b.start_date, b.end_date) && b.end_date > today && counts.get(String(b.id)) === 1);
     const review = reason => reviews.push({ actionId: a.id, source: a.source, uid: a.uid, reason });
-    if (rows.length !== linked.length || platform.some(b => counts.get(String(b.id)) !== 1)) review("ambiguous_or_missing_link");
+    if (uidCounts.get(key(a.source, a.uid)) !== 1 || rows.length !== linked.length || platform.some(b => counts.get(String(b.id)) !== 1)) { review("ambiguous_or_missing_link"); continue; }
     if (!sourceRow) {
       if (current.uids?.has(key(a.source, a.uid))) { review("uid_present_without_valid_period"); continue; }
-      // A replacement UID is never guessed. The new external event stays blocking;
-      // the old linked record is cancelled, not deleted.
-      for (const b of candidates) changes.push({ kind: "cancel", action: a, booking: b, patch: { status: "cancelled" } });
+      if (!current.confirmedMissing?.has(key(a.source, a.uid))) continue;
+      // A different UID is never treated as proof of the same identity.
+      // A confirmed absence releases the old dossier; a replacement occupation
+      // continues to block independently. An administrator decides any relink.
+      for (const b of candidates.filter(b => !b.external_sync_manual_hold)) changes.push({ kind: "cancel", action: a, booking: b, patch: { status: "cancelled" } });
+      if (candidates.some(b => b.external_sync_manual_hold)) review("manual_reactivation_source_absent");
       if (candidates.length && (current.occupations || []).some(o => o.source === a.source && o.external_uid !== a.uid && o.start_date < a.end_date && o.end_date > a.start_date)) review("possible_replacement_uid");
       if (ids(a, "created_block_ids").length || rows.some(b => !platform.includes(b))) review("independent_manual_items_preserved");
       continue;
     }
     if (!valid(sourceRow.start_date, sourceRow.end_date)) continue;
-    if (platform.some(b => b.status === "cancelled") && sourceRow.end_date > today) review("cancelled_uid_present_again");
+    for (const b of candidates.filter(b => b.external_sync_manual_hold)) {
+      changes.push({ kind: "resume", action: a, booking: b, patch: { external_sync_manual_hold: false } });
+    }
+    for (const b of platform.filter(b => b.status === "cancelled" && valid(b.start_date, b.end_date) && b.end_date > today)) {
+      // The persisted, matching auto-cancellation event is required. Manual
+      // cancellations and unknown origins remain untouched.
+      const e = b.autoCancellation;
+      const previous = e?.previous?.status;
+      const timestampMatches = Number.isFinite(Date.parse(b.cancelled_at)) && Date.parse(b.cancelled_at) === Date.parse(e?.synchronized_at);
+      if (!timestampMatches || e?.source !== a.source || e?.external_uid !== a.uid || e?.changes?.status !== "cancelled" || !active.has(previous)) { review("cancelled_uid_present_again_manual_or_unknown"); continue; }
+      if (sourceRow.start_date !== a.start_date || sourceRow.end_date !== a.end_date || b.start_date !== e.previous.start_date || b.end_date !== e.previous.end_date || b.start_date < sourceRow.start_date || b.end_date > sourceRow.end_date) { review("reactivation_dates_changed"); continue; }
+      changes.push({ kind: "restore", action: a, booking: b, patch: { status: previous } });
+    }
     if (sourceRow.start_date === a.start_date && sourceRow.end_date === a.end_date && candidates.every(b => b.start_date === a.start_date && b.end_date === a.end_date)) continue;
     // Only a 1:1 conversion of the entire original period can be resized automatically.
     // A split may contain unrelated reservations/blocks; never invent their new boundaries.
@@ -46,6 +62,7 @@ export function planExternalBookingSync(actions, bookings, current, today) {
       continue;
     }
     const b = candidates[0];
+    if (b.external_sync_manual_hold) { review("manual_reactivation_dates_changed"); continue; }
     const matchesOriginal = b.start_date === a.start_date && b.end_date === a.end_date;
     const matchesSource = b.start_date === sourceRow.start_date && b.end_date === sourceRow.end_date;
     const originalItem = a.payload?.items?.length === 1 ? a.payload.items[0] : null;
@@ -64,14 +81,16 @@ export async function reconcileLinkedExternalBookings(repository, actions, curre
   const plan = planExternalBookingSync(actions, bookings, current, today);
   const applied = [];
   for (const change of plan.changes) {
-    if (!change.matchesSource && !await repository.updateBooking(change, now)) continue;
-    if (!change.matchesSource) {
-      await repository.logChange(change, now);
+    // One RPC performs status/date change + history and checks the latest feed,
+    // optimistic version and conflicts. A conflict is a review, not a write.
+    const result = await repository.applyChange(change, now);
+    if (result?.outcome === "review") {
+      plan.reviews.push({ actionId: change.action.id, source: change.action.source, uid: change.action.uid, reason: result.reason });
+    } else if (result?.outcome === "applied") {
       applied.push(change.kind);
     }
-    if (change.kind === "dates") await repository.updateActionDates(change, now);
   }
-  return { cancelled: applied.filter(k => k === "cancel").length, resized: applied.filter(k => k === "dates").length, reviews: plan.reviews };
+  return { cancelled: applied.filter(k => k === "cancel").length, restored: applied.filter(k => k === "restore").length, resized: applied.filter(k => k === "dates").length, reviews: plan.reviews };
 }
 
 // Validate the transport envelope before passing a feed to the permissive parser.

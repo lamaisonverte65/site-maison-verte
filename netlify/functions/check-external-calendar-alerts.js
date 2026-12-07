@@ -50,24 +50,17 @@ async function getCurrentExternalOccupancies() {
     toDateString,
     (error) => console.error("Erreur lecture ICS alerte:", error.message),
   );
-  const { uids, occupations, successfulSources } = result;
-  if (!successfulSources.length) throw new Error("Toutes les sources iCal externes sont indisponibles.");
-  return { uids, occupations, successfulSources };
+  if (!result.successfulSources.length) throw new Error("Toutes les sources iCal externes sont indisponibles.");
+  return result;
 }
 
 const occupancyRepository = {
-  async upsertOccupancies(rows) {
-    const { error } = await supabase.from("external_occupancies")
-      .upsert(rows, { onConflict: "source,external_uid" });
+  async applySnapshot(source, rows, explicit, seenAt, today) {
+    const { data, error } = await supabase.rpc("apply_external_calendar_snapshot", {
+      p_source: source, p_rows: rows, p_cancelled_uids: explicit, p_seen_at: seenAt, p_today: today,
+    });
     if (error) throw error;
-  },
-  async retireUnseenOccupancies(source, seenAt) {
-    const { error } = await supabase.from("external_occupancies")
-      .update({ is_current: false, updated_at: seenAt })
-      .eq("source", source)
-      .eq("is_current", true)
-      .lt("last_seen_at", seenAt);
-    if (error) throw error;
+    return data;
   },
 };
 
@@ -170,63 +163,102 @@ const linkedBookingRepository = {
   async loadBookings(ids) {
     const rows = [];
     for (let i = 0; i < ids.length; i += 100) {
-      const { data, error } = await supabase.from("booking_requests").select("id,source,status,start_date,end_date,nights,updated_at").in("id", ids.slice(i, i + 100));
+      const { data, error } = await supabase.from("booking_requests").select("id,source,status,start_date,end_date,nights,updated_at,cancelled_at,external_sync_manual_hold").in("id", ids.slice(i, i + 100));
       if (error) throw error;
       rows.push(...(data || []));
     }
+    // Query only cancelled candidates. The original cancellation event is the
+    // authority for restoration, including legacy SYNC-01 records.
+    for (const row of rows.filter(b => b.status === "cancelled" && b.cancelled_at)) {
+      const { data, error } = await supabase.from("booking_events").select("metadata")
+        .eq("booking_request_id", row.id).eq("event_type", "external_calendar_booking_cancelled")
+        .eq("actor", "system").order("created_at", { ascending: false }).limit(1).maybeSingle();
+      if (error) throw error;
+      row.autoCancellation = data?.metadata || null;
+    }
     return rows;
   },
-  async updateBooking(change, now) {
-    const b = change.booking;
-    // Optimistic guard: do not overwrite a concurrent manual edit.
-    let query = supabase.from("booking_requests").update({ ...change.patch, updated_at: now,
-      ...(change.kind === "cancel" ? { cancelled_at: now } : {}) })
-      .eq("id", b.id).eq("source", b.source).eq("status", b.status).eq("start_date", b.start_date).eq("end_date", b.end_date);
-    query = b.updated_at ? query.eq("updated_at", b.updated_at) : query.is("updated_at", null);
-    const { data, error } = await query.select("id").maybeSingle();
-    if (error) throw error;
-    return Boolean(data);
-  },
-  async logChange(change, now) {
-    const { error } = await supabase.from("booking_events").insert({
-      booking_request_id: change.booking.id,
-      event_type: change.kind === "cancel" ? "external_calendar_booking_cancelled" : "external_calendar_booking_dates_changed",
-      label: change.kind === "cancel" ? "Annulation externe iCal" : "Modification des dates iCal",
-      message: "Synchronisation automatique de la réservation externe liée.",
-      actor: "system",
-      metadata: { source: change.action.source, external_uid: change.action.uid, previous: { start_date: change.booking.start_date, end_date: change.booking.end_date, status: change.booking.status }, changes: change.patch, synchronized_at: now },
+  async applyChange(change, now) {
+    const { data, error } = await supabase.rpc("apply_external_booking_sync", {
+      p_booking_id: change.booking.id, p_action_id: String(change.action.id), p_kind: change.kind,
+      p_expected_updated_at: change.booking.updated_at || null, p_expected_status: change.booking.status,
+      p_snapshot_at: now, p_start_date: change.patch.start_date || null, p_end_date: change.patch.end_date || null,
     });
-    if (error) console.error("SYNC-01 historique:", error.message);
-  },
-  async updateActionDates(change, now) {
-    const { error } = await supabase.from("external_calendar_actions")
-      .update({ start_date: change.patch.start_date, end_date: change.patch.end_date, updated_at: now })
-      .eq("id", change.action.id).eq("source", change.action.source).eq("uid", change.action.uid).eq("is_active", true);
     if (error) throw error;
+    return data;
   },
 };
 
+const REVIEW_LABELS = {
+  conflicting_occupation: "Conflit de dates : aucune réactivation/modification automatique.",
+  ambiguous_or_missing_link: "Lien iCal ambigu ou incomplet : décision manuelle.",
+  cancelled_uid_present_again_manual_or_unknown: "UID présent, annulation manuelle ou historique incertain : décision manuelle.",
+  reactivation_identity_or_dates: "Identité ou dates à vérifier avant réactivation.",
+  reactivation_dates_changed: "Dates modifiées : vérifier avant réactivation.",
+  manual_reactivation_source_absent: "Fiche réactivée manuellement, UID encore absent.",
+  possible_replacement_uid: "Autre UID sur une période voisine : aucun transfert automatique de la fiche.",
+  suspicious_source_disappearance: "Plusieurs occupations absentes simultanément : confirmation renforcée avant annulation.",
+};
+
+async function sendSyncReviews(actions, reviews, current, now) {
+  const groups = new Map();
+  for (const r of reviews || []) {
+    if (!groups.has(r.actionId)) groups.set(r.actionId, new Set());
+    groups.get(r.actionId).add(r.reason);
+  }
+  for (const action of actions) {
+    if (!current.successfulSources.includes(action.source)) continue;
+    const reasons = [...(groups.get(action.id) || [])].sort();
+    if (current.suspiciousSources.includes(action.source) && current.pendingMissing.has(`${action.source}\u0000${action.uid}`)) reasons.push("suspicious_source_disappearance");
+    const signature = [...new Set(reasons)].sort().join("|") || null;
+    if (!signature) {
+      if (action.sync_review_signature) {
+        const { error } = await supabase.from("external_calendar_actions").update({sync_review_signature:null,sync_review_claimed_at:null,sync_review_sent_at:null}).eq("id",action.id).eq("sync_review_signature",action.sync_review_signature);
+        if (error) throw error;
+      }
+      continue;
+    }
+    if (action.sync_review_signature === signature && action.sync_review_sent_at) continue;
+    if (action.sync_review_signature === signature && action.sync_review_claimed_at && Date.parse(now)-Date.parse(action.sync_review_claimed_at)<900000) continue;
+    // CAS prevents two scheduled runs from claiming the same review.
+    let claim = supabase.from("external_calendar_actions").update({sync_review_signature:signature,sync_review_claimed_at:now,sync_review_sent_at:null}).eq("id",action.id).eq("is_active",true);
+    claim = action.sync_review_signature == null ? claim.is("sync_review_signature",null) : claim.eq("sync_review_signature",action.sync_review_signature);
+    claim = action.sync_review_claimed_at == null ? claim.is("sync_review_claimed_at",null) : claim.eq("sync_review_claimed_at",action.sync_review_claimed_at);
+    const {data,error} = await claim.select("id").maybeSingle();
+    if (error) throw error;
+    if (!data) continue;
+    const to = String(process.env.EXTERNAL_CALENDAR_ALERT_EMAIL || "lamaisonverte65@gmail.com").trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) throw new Error("Destinataire d'alerte calendrier invalide.");
+    const details = [...new Set(reasons)].map(reason => `<li>${escapeHtml(REVIEW_LABELS[reason] || reason)}</li>`).join("");
+    try {
+      const response = await resendEmail({from:"La Maison Verte <contact@lamaisonverte65.fr>",to:[to],subject:"Calendrier externe — vérification nécessaire",html:`<h2>${escapeHtml(action.source)} : ${escapeHtml(action.start_date || "?")} → ${escapeHtml(action.end_date || "?")}</h2><p>UID : ${escapeHtml(action.uid)}</p><ul>${details}</ul>`});
+      if (!response.ok) throw new Error("Envoi de l'alerte SYNC-02 refusé.");
+      const {error: markError} = await supabase.from("external_calendar_actions").update({sync_review_sent_at:new Date().toISOString()}).eq("id",action.id).eq("sync_review_signature",signature).eq("sync_review_claimed_at",now);
+      if (markError) throw markError;
+    } catch (e) {
+      await supabase.from("external_calendar_actions").update({sync_review_claimed_at:null}).eq("id",action.id).eq("sync_review_signature",signature).eq("sync_review_claimed_at",now);
+      throw e;
+    }
+  }
+}
+
 export async function runExternalCalendarAlerts({ sendAlertEmails = false } = {}) {
-  const current = await getCurrentExternalOccupancies();
   const seenAt = new Date().toISOString();
-  await persistExternalOccupancies(
-    occupancyRepository,
-    current.occupations,
-    seenAt,
-    current.successfulSources,
-  );
+  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Paris", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(seenAt));
+  const observed = await getCurrentExternalOccupancies();
+  const persisted = await persistExternalOccupancies(occupancyRepository, observed.occupations, seenAt, observed.successfulSources, { cancelledUids: observed.cancelledUids, today });
+  const current = { ...observed, ...persisted };
   const { data: linkedActions, error: linkedError } = await supabase.from("external_calendar_actions")
     .select("*").eq("is_active", true).in("action", ["convert", "split", "manual_periods"]);
   if (linkedError) throw linkedError;
-  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Paris", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(seenAt));
   let linkedResult = null;
   let linkedFailure = null;
   try {
     linkedResult = await reconcileLinkedExternalBookings(linkedBookingRepository, linkedActions || [], current, today, seenAt);
-    if (linkedResult.reviews.length) console.warn("SYNC-01 rapprochements à vérifier", JSON.stringify(linkedResult.reviews));
+    if (linkedResult.reviews.length) console.warn("SYNC-02 rapprochements à vérifier", JSON.stringify(linkedResult.reviews));
   } catch (error) {
     linkedFailure = error;
-    console.error("SYNC-01 synchronisation des fiches:", error.message);
+    console.error("SYNC-02 synchronisation des fiches:", error.message);
   }
   const { conflictResult, missingResult } = await runIndependentAlertPaths(
     async () => {
@@ -246,6 +278,12 @@ export async function runExternalCalendarAlerts({ sendAlertEmails = false } = {}
     async () => {
       if (!sendAlertEmails) return { checked: 0, missing: 0, skipped: true };
       const actions = (linkedActions || []).filter(action => !action.end_date || action.end_date > today);
+      // Re-arm disappearance alerts only after the actual source UID returns.
+      const returned = actions.filter(a => current.successfulSources.includes(a.source) && current.uids.has(`${a.source}\u0000${a.uid}`) && String(a.alert_status || "").startsWith("missing_"));
+      for (const action of returned) {
+        const {error} = await supabase.from("external_calendar_actions").update({alert_status:"ok",alert_sent_at:null}).eq("id",action.id).eq("alert_status",action.alert_status);
+        if (error) throw error;
+      }
       const missing = missingActionsFromSuccessfulSources(actions, current);
       const repository = alertRepository();
       const claimed = await claimMissingAlerts(repository, missing);
@@ -258,6 +296,7 @@ export async function runExternalCalendarAlerts({ sendAlertEmails = false } = {}
           throw alertError;
         }
       }
+      if (!linkedFailure) await sendSyncReviews(actions, linkedResult?.reviews || [], current, seenAt);
       return { checked: (actions || []).length, missing: claimed.length };
     }
   );

@@ -91,6 +91,7 @@ function EditableReservationForm({ request, form, onChange, onCancel, onPreview,
   const isPersonal = form.bookingKind === "personal";
   const isSite = form.bookingKind === "site";
   const isV410 = isSite && request?.contract_total != null && request?.deposit_rate != null && request?.deposit_basis != null && request?.deposit_amount != null;
+  const isPlatform = ["booking", "airbnb"].includes(getBookingKind(request));
   const statusLabel = STATUS_OPTIONS.find(([value]) => value === form.status)?.[1] || form.status || "-";
   const bookingKindLabel = { site: "Réservation client / site", booking: "Réservation Booking", airbnb: "Réservation Airbnb", personal: "Réservation personnelle" }[form.bookingKind] || form.bookingKind || "-";
 
@@ -111,7 +112,7 @@ function EditableReservationForm({ request, form, onChange, onCancel, onPreview,
           <h4>Statut et dates</h4>
         <div style={styles.detailGrid}>
           <label style={fieldStyle}><span style={labelStyle}>Statut</span>
-            {isV410 ? (
+            {(isV410 || isPlatform) ? (
               <div style={{ ...inputStyle, background: "#f1f5f9", color: "#475569" }}>{statusLabel} — lecture seule, utiliser les actions métier</div>
             ) : (
               <select style={inputStyle} value={form.status} onChange={(event) => update("status", event.target.value)}>
@@ -278,6 +279,20 @@ export default function ReservationPanel({
     };
   }
 
+  async function reactivateExternalBooking() {
+    if (savingEdit || !request?.id || request.status !== "cancelled" || !["booking", "airbnb"].includes(getBookingKind(request))) return;
+    if (!window.confirm("Réactiver cette fiche sans modifier les coordonnées ni les montants ? Les dates seront occupées. En cas d'absence iCal, le suivi automatique reprendra au retour de l'UID.")) return;
+    setSavingEdit(true); setEditMessage("");
+    try {
+      const response = await fetch("/.netlify/functions/reactivate-external-booking", { method: "POST", headers: await getAdminFetchHeaders(), body: JSON.stringify({ bookingId: request.id, updatedAt: request.updated_at || null, confirm: true }) });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || "Réactivation impossible.");
+      setEditMessage(result.manualHold ? "Réservation réactivée. Suivi iCal en attente du retour de l'UID." : "Réservation réactivée.");
+      await onReservationUpdated?.();
+    } catch (error) { setEditMessage("Erreur : " + error.message); }
+    finally { setSavingEdit(false); }
+  }
+
   function buildEditPayload() {
     const payload = {
       bookingId: request.id, bookingKind: editForm.bookingKind, status: editForm.status, customerId: editForm.customerId || null,
@@ -392,6 +407,8 @@ export default function ReservationPanel({
               onRefuse={onRefuse}
               onConfirm={onConfirm}
               onCancel={onCancel}
+              onReactivate={reactivateExternalBooking}
+              reactivating={savingEdit}
             />
           </PermissionGate>
         </section>

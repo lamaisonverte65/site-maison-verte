@@ -11,7 +11,7 @@ export function externalCalendarRunPolicy(env = process.env) {
 }
 
 // Une source indisponible ne peut jamais prouver la disparition d'un UID.
-export function missingActionsFromSuccessfulSources(actions, { uids, successfulSources }) {
+export function missingActionsFromSuccessfulSources(actions, { uids, successfulSources, confirmedMissing }) {
   const checked = new Set((successfulSources || []).map((value) => String(value || "").toLowerCase()));
   const present = uids || new Set();
   return (actions || []).filter((action) => {
@@ -19,6 +19,7 @@ export function missingActionsFromSuccessfulSources(actions, { uids, successfulS
     return checked.has(source)
       && action.uid
       && !present.has(`${source}\u0000${action.uid}`)
+      && confirmedMissing?.has(`${source}\u0000${action.uid}`)
       && action.alert_status !== "missing_alerted";
   });
 }
@@ -38,6 +39,7 @@ export async function collectExternalCalendarFeeds(
 ) {
   const uids = new Set();
   const occupations = [];
+  const cancelledUids = new Set();
   const successfulSources = [];
 
   for (const sourceConfig of sources || []) {
@@ -45,23 +47,29 @@ export async function collectExternalCalendarFeeds(
       const events = await fetchEvents(sourceConfig.url);
       const sourceUids = [];
       const sourceOccupations = [];
+      const sourceCancelled = [];
+      const seen = new Set();
       for (const key in events) {
         const event = events[key];
         if (!event || event.type !== "VEVENT") continue;
         if (!event.uid) throw new Error("VEVENT sans UID");
-        if (String(event.status || "").toUpperCase() === "CANCELLED") continue;
+        const uid = String(event.uid);
+        if (seen.has(uid)) throw new Error("UID iCal ambigu");
+        seen.add(uid);
+        if (String(event.status || "").toUpperCase() === "CANCELLED") { sourceCancelled.push(`${sourceConfig.source}\u0000${uid}`); continue; }
         const startDate = toDateString(event.start);
         const endDate = toDateString(event.end);
         if (!startDate || !endDate || endDate <= startDate) throw new Error("VEVENT aux dates invalides");
-        sourceUids.push(`${sourceConfig.source}\u0000${event.uid}`);
+        sourceUids.push(`${sourceConfig.source}\u0000${uid}`);
         sourceOccupations.push({
           source: sourceConfig.source,
-          external_uid: event.uid,
+          external_uid: uid,
           start_date: startDate,
           end_date: endDate,
         });
       }
       sourceUids.forEach((uid) => uids.add(uid));
+      sourceCancelled.forEach(uid => cancelledUids.add(uid));
       occupations.push(...sourceOccupations);
       successfulSources.push(sourceConfig.source);
     } catch (error) {
@@ -69,7 +77,7 @@ export async function collectExternalCalendarFeeds(
     }
   }
 
-  return { uids, occupations, successfulSources };
+  return { uids, occupations, successfulSources, cancelledUids };
 }
 
 export async function runIndependentAlertPaths(runConflictChecks, runMissingChecks) {
@@ -96,36 +104,20 @@ export async function runIndependentAlertPaths(runConflictChecks, runMissingChec
   return { conflictResult, missingResult };
 }
 
-export async function persistExternalOccupancies(repository, occupations, seenAt, successfulSources = null) {
-  const timestamp = String(seenAt || "").trim();
-  const byTarget = new Map();
-  for (const occupation of occupations || []) {
-    const source = String(occupation?.source || "").trim().toLowerCase();
-    const externalUid = String(occupation?.external_uid || occupation?.uid || "").trim();
-    const startDate = String(occupation?.start_date || "").slice(0, 10);
-    const endDate = String(occupation?.end_date || "").slice(0, 10);
-    if (!["booking", "airbnb"].includes(source) || !externalUid) continue;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate) || endDate <= startDate) continue;
-    byTarget.set(`${source}\u0000${externalUid}`, {
-      source,
-      external_uid: externalUid,
-      start_date: startDate,
-      end_date: endDate,
-      is_current: true,
-      last_seen_at: timestamp,
-      updated_at: timestamp,
-    });
+// Atomic snapshot adapter: no retirement from a single successful read.
+export async function persistExternalOccupancies(repository, occupations, seenAt, successfulSources = [], { cancelledUids = new Set(), today } = {}) {
+  const acceptedSources = [], confirmedMissing = new Set(), pendingMissing = new Set(), reviews = [];
+  for (const source of [...new Set(successfulSources)]) {
+    if (!["booking", "airbnb"].includes(source)) continue;
+    const rows = occupations.filter(o => o.source === source).map(o => ({ external_uid: o.external_uid, start_date: o.start_date, end_date: o.end_date }));
+    const prefix = `${source}\u0000`;
+    const explicit = [...cancelledUids].filter(k => k.startsWith(prefix)).map(k => k.slice(prefix.length));
+    const result = await repository.applySnapshot(source, rows, explicit, seenAt, today);
+    if (!result?.accepted) continue; // An older/concurrent snapshot is not authoritative.
+    acceptedSources.push(source);
+    for (const uid of result.confirmed_missing || []) confirmedMissing.add(prefix + uid);
+    for (const uid of result.pending_missing || []) pendingMissing.add(prefix + uid);
+    if (result.suspicious) reviews.push(source);
   }
-  const rows = [...byTarget.values()];
-  const auditedSources = new Set(
-    (Array.isArray(successfulSources) ? successfulSources : rows.map((row) => row.source))
-      .map((source) => String(source || "").trim().toLowerCase())
-      .filter((source) => ["booking", "airbnb"].includes(source)),
-  );
-  for (const source of auditedSources) {
-    const sourceRows = rows.filter((row) => row.source === source);
-    if (sourceRows.length) await repository.upsertOccupancies(sourceRows);
-    await repository.retireUnseenOccupancies(source, timestamp);
-  }
-  return rows;
+  return { successfulSources: acceptedSources, confirmedMissing, pendingMissing, suspiciousSources: reviews };
 }
