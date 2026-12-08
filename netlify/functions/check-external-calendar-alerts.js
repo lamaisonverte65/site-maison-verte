@@ -8,6 +8,7 @@ import {
   missingActionsFromSuccessfulSources,
   persistExternalOccupancies,
   runIndependentAlertPaths,
+  summarizeExternalFeed,
 } from "./_lib/external-calendar-alerts.js";
 import {
   processExternalConflictAlerts,
@@ -38,13 +39,14 @@ async function getCurrentExternalOccupancies() {
   if (!sources.length) throw new Error("Aucune source iCal externe configurée.");
   const result = await collectExternalCalendarFeeds(
     sources,
-    async (url) => {
+    async (url, source) => {
       const response = await fetch(url, { signal: AbortSignal.timeout(12000), cache: "no-store" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const text = await response.text();
       const count = validateExternalCalendarText(text);
       const parsed = ical.sync.parseICS(text);
       if (Object.values(parsed).filter(e => e?.type === "VEVENT").length !== count) throw new Error("VEVENT iCal incomplets ou UID ambigus");
+      console.info("SYNC-03 ICS reçu", JSON.stringify({ source, ...summarizeExternalFeed(text, parsed) }));
       return parsed;
     },
     toDateString,

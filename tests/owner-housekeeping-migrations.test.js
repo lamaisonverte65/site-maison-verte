@@ -42,7 +42,7 @@ test("the new calendar export uses service role before phase B removes anonymous
 
 test("the public calendar export does not return private guest fields through service role", () => {
   assert.match(exportIcal, /\.from\("calendar_blocks"\)[\s\S]*?\.select\("id,start_date,end_date"\)/i);
-  assert.match(exportIcal, /\.from\("booking_requests"\)[\s\S]*?\.select\("id,start_date,end_date,status"\)/i);
+  assert.match(exportIcal, /\.from\("booking_requests"\)[\s\S]*?\.select\("id,start_date,end_date,status,source"\)/i);
   assert.doesNotMatch(exportIcal, /block\.title/i);
   assert.doesNotMatch(exportIcal, /block\.notes/i);
   assert.doesNotMatch(exportIcal, /request\.guest_(?:first_name|last_name|email|phone)/i);

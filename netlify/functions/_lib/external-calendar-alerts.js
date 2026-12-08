@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { emailAutomationAllowed, isKnownLiveDeployment } from "./email-delivery-policy.js";
 
 // La mise à jour des occupations est réservée au déploiement public canonique.
@@ -31,6 +32,17 @@ export async function claimMissingAlerts(repository, actions) {
   return results.filter(Boolean);
 }
 
+// Diagnostic only. Do not retain the raw feed, URL, guest details or plain UIDs.
+// Full SHA-256 UID hashes allow comparison across successive snapshots.
+export function summarizeExternalFeed(rawText, parsedEvents) {
+  const sha256 = value => createHash("sha256").update(String(value)).digest("hex");
+  const entries = Object.values(parsedEvents || {}).filter(event => event?.type === "VEVENT").map(event => ({
+    uidHash: sha256(event.uid || ""),
+    cancelled: String(event.status || "").toUpperCase() === "CANCELLED",
+  })).sort((a, b) => a.uidHash.localeCompare(b.uidHash));
+  return { sha256: sha256(rawText), eventCount: entries.length, entries };
+}
+
 export async function collectExternalCalendarFeeds(
   sources,
   fetchEvents,
@@ -44,7 +56,7 @@ export async function collectExternalCalendarFeeds(
 
   for (const sourceConfig of sources || []) {
     try {
-      const events = await fetchEvents(sourceConfig.url);
+      const events = await fetchEvents(sourceConfig.url, sourceConfig.source);
       const sourceUids = [];
       const sourceOccupations = [];
       const sourceCancelled = [];

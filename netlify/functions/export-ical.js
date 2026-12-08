@@ -1,10 +1,3 @@
-import { createClient } from "@supabase/supabase-js";
-
-const supabase = createClient(
-  process.env.VITE_SUPABASE_URL,
-  process.env.SUPABASE_SERVICE_ROLE_KEY
-);
-
 const BLOCKING_BOOKING_STATUSES = [
   "pending",
   "accepted",
@@ -13,6 +6,15 @@ const BLOCKING_BOOKING_STATUSES = [
   "fully_paid",
   "confirmed",
 ];
+
+// Booking and Airbnb exchange their calendars directly. Enriching a provider
+// reservation locally must not turn it into a new outgoing site reservation.
+// Keep unknown/legacy sources and independent administrative blocks blocking.
+const EXTERNAL_BOOKING_SOURCES = new Set(["booking", "booking_import", "airbnb", "airbnb_import"]);
+
+export function isSiteOwnedBooking(request) {
+  return !EXTERNAL_BOOKING_SOURCES.has(String(request?.source || "").trim().toLowerCase());
+}
 
 function formatDateForIcal(dateString) {
   return dateString.replaceAll("-", "");
@@ -49,10 +51,10 @@ export function buildIcalCalendar({ blocks = [], requests = [], now = new Date()
       description: "Période indisponible",
       now,
     })
-  );
+  ).sort();
 
   const requestEvents = requests
-    .filter((request) => BLOCKING_BOOKING_STATUSES.includes(request.status))
+    .filter((request) => BLOCKING_BOOKING_STATUSES.includes(request.status) && isSiteOwnedBooking(request))
     .map((request) =>
       createEvent({
         uid: `request-${request.id}@lamaisonverte65.fr`,
@@ -62,7 +64,7 @@ export function buildIcalCalendar({ blocks = [], requests = [], now = new Date()
         description: "Période indisponible",
         now,
       })
-    );
+    ).sort();
 
   return [
     "BEGIN:VCALENDAR",
@@ -76,8 +78,14 @@ export function buildIcalCalendar({ blocks = [], requests = [], now = new Date()
   ].join("\r\n");
 }
 
-export async function handler() {
+export async function handler(event, context, dependencies = {}) {
   try {
+    // Lazy initialization also permits exercising the real handler with a
+    // read-only test repository and no live credentials.
+    const supabase = dependencies.supabase || (await import("@supabase/supabase-js")).createClient(
+      process.env.VITE_SUPABASE_URL,
+      process.env.SUPABASE_SERVICE_ROLE_KEY
+    );
     const { data: blocks, error: blocksError } = await supabase
       .from("calendar_blocks")
       .select("id,start_date,end_date");
@@ -86,7 +94,7 @@ export async function handler() {
 
     const { data: requests, error: requestsError } = await supabase
       .from("booking_requests")
-      .select("id,start_date,end_date,status")
+      .select("id,start_date,end_date,status,source")
       .in("status", BLOCKING_BOOKING_STATUSES);
 
     if (requestsError) throw requestsError;
@@ -98,6 +106,7 @@ export async function handler() {
       headers: {
         "Content-Type": "text/calendar; charset=utf-8",
         "Content-Disposition": "inline; filename=la-maison-verte.ics",
+        "Cache-Control": "no-store, max-age=0",
       },
       body: calendar,
     };

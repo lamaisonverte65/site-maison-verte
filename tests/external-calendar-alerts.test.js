@@ -129,3 +129,17 @@ test("a conflict alert failure does not suppress the existing missing-ICS alert 
 
   assert.deepEqual(calls, ["conflicts", "missing-ics"]);
 });
+
+test("SYNC-03: snapshots have comparable UID fingerprints without raw ICS, names or URLs", async () => {
+  const { summarizeExternalFeed } = await import("../netlify/functions/_lib/external-calendar-alerts.js");
+  const first = { one: {type: "VEVENT", uid: "private-uid", summary: "private-name", url: "https://private-url"}, two: {type: "VEVENT", uid: "other-uid", status: "CANCELLED"} };
+  const a = summarizeExternalFeed("private raw feed", first);
+  const b = summarizeExternalFeed("changed private raw feed", {one: first.one});
+  assert.equal(a.eventCount, 2);
+  assert.equal(b.eventCount, 1);
+  assert.ok(a.entries.some(x => x.uidHash === b.entries[0].uidHash && !x.cancelled));
+  assert.equal(a.entries.filter(x => x.cancelled).length, 1);
+  assert.notEqual(a.sha256, b.sha256);
+  assert.doesNotMatch(JSON.stringify(a), /private|other-uid|http/);
+  assert.match(a.sha256, /^[a-f0-9]{64}$/);
+});
